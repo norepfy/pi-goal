@@ -48,7 +48,7 @@ export default function goal(pi: ExtensionAPI) {
       }
       if (!resume) pi.appendEntry(key, action);
       run = { checks: 0, usedTools: false, reported: false };
-      ctx.ui.setStatus(key, "⚽ Goal · Esc to stop");
+      ctx.ui.setStatus(key, "⚽ Goal");
       pi.sendMessage({
         customType: key,
         details: resume ? "resume" : "start",
