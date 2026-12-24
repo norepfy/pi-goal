@@ -71,7 +71,8 @@ export default function goal(pi: ExtensionAPI) {
   pi.on("context", ({ messages }) => {
     if (!run) return;
     const anchor = messages.findLastIndex(m => m.role === "user" || m.role === "custom" || m.role === "compactionSummary");
-    const content = messages[anchor]?.content === run.objective ? instructions : `${instructions}\nGoal:\n${run.objective}`;
+    const last = messages[anchor];
+    const content = last?.role === "custom" && last.content === run.objective ? instructions : `${instructions}\nGoal:\n${run.objective}`;
     messages.splice(anchor + 1, 0, {
       role: "user", content, timestamp: Date.now(),
     });
