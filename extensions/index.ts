@@ -1,8 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 const key = "pi-buff.goal";
-const instructions = `Keep doing worthwhile work within authorization. Check every requirement against actual results, not plans. Later user instructions override earlier ones.
-End with one plain line: Goal met: <evidence> or Goal stopped: <gap and why blocked or not worth continuing>.`;
+const instructions = `Continue worthwhile authorized work. Follow later user changes. Finish with Goal met: <evidence> or Goal stopped: <gap and reason>.`;
 
 function savedGoal(ctx: ExtensionContext) {
   const entry = ctx.sessionManager.getBranch().findLast(e => e.type === "custom" && e.customType === key);
@@ -40,12 +39,13 @@ export default function goal(pi: ExtensionAPI) {
         return;
       }
       pi.sendMessage({ customType: key, content: objective, display: true }, { triggerTurn: true });
+      await ctx.waitForIdle();
     },
   });
 
-  pi.on("before_agent_start", (event, ctx) => {
-    if (event.messageType !== "custom" || event.message.customType !== key) return;
-    const objective = event.message.content;
+  pi.on("message_start", ({ message }, ctx) => {
+    if (message.role !== "custom" || message.customType !== key) return;
+    const objective = message.content;
     if (typeof objective !== "string") return;
     run = { objective, checks: 0, usedTools: false, reported: false };
     pi.appendEntry(key, objective);
@@ -93,6 +93,11 @@ export default function goal(pi: ExtensionAPI) {
       }],
       continue: true,
     };
+  });
+
+  // During auto-compaction Pi routes Esc to abortCompaction rather than abort.
+  pi.on("session_compact_failed", (event, ctx) => {
+    if (run && event.aborted) ctx.abort();
   });
 
   pi.on("agent_settled", (_, ctx) => {
