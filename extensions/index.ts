@@ -1,6 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
-const key = "pi-buff.goal";
+const key = "goal";
 const instructions = `Continue worthwhile authorized work. Follow later user changes. Finish with Goal met: <evidence> or Goal stopped: <gap and reason>.`;
 
 function savedGoal(ctx: ExtensionContext) {
@@ -20,7 +20,7 @@ export default function goal(pi: ExtensionAPI) {
   // Only the objective survives navigation. Permission to continue belongs to one Pi run.
   let run: { checks: number; usedTools: boolean; reported: boolean } | undefined;
 
-  pi.registerCommand("goal", {
+  pi.registerCommand(key, {
     description: "Set or inspect a goal: /goal [objective | resume | clear] (Esc stops)",
     async handler(args, ctx) {
       const action = args.trim();
@@ -50,7 +50,8 @@ export default function goal(pi: ExtensionAPI) {
       run = { checks: 0, usedTools: false, reported: false };
       ctx.ui.setStatus(key, "Goal · Esc to stop");
       pi.sendMessage({
-        customType: resume ? key + ".resume" : key,
+        customType: key,
+        details: resume ? "resume" : "start",
         content: resume ? "Resume the goal." : action,
         display: true,
       }, { triggerTurn: true });
@@ -72,7 +73,7 @@ export default function goal(pi: ExtensionAPI) {
   pi.on("context", ({ messages }, ctx) => {
     if (!run) return;
     // Never reissue the old objective as a newer command than the user's corrections.
-    if (!messages.some(m => m.role === "custom" && m.customType === key)) {
+    if (!messages.some(m => m.role === "custom" && m.customType === key && m.details === "start")) {
       const saved = savedGoal(ctx);
       if (saved) messages.unshift({
         role: "user", content: "Earlier goal and later user history: " + JSON.stringify(saved), timestamp: 0,
