@@ -1,6 +1,6 @@
 {
   "name": "pi-buff-goal",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "type": "module",
   "description": "Pursue a goal until it is verified, blocked or no longer worth pursuing.",
   "license": "SEE LICENSE IN LICENSE",
@@ -8,11 +8,21 @@
     "type": "git",
     "url": "git+https://github.com/norepfy/pi-goal.git"
   },
-  "keywords": ["pi-package"],
-  "files": ["extensions", "assets", "README.zh.md"],
+  "keywords": [
+    "pi-package"
+  ],
+  "files": [
+    "extensions",
+    "assets",
+    "README.zh.md"
+  ],
   "pi": {
     "image": "https://raw.githubusercontent.com/norepfy/pi-buff/cf74a90a539a19be178462eb4ffbb2b61cd3116f/assets/pi-goal.png",
-    "extensions": ["./extensions/index.ts"]
+    "extensions": [
+      "./extensions/index.ts"
+    ]
   },
-  "peerDependencies": { "@earendil-works/pi-coding-agent": ">=1.10.0" }
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": ">=1.10.0"
+  }
 }
