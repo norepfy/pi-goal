@@ -1,19 +1,67 @@
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ContextEditEntry, ContextEditableContent, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 const key = "goal";
 const instructions = `Continue worthwhile authorized work. Follow later user changes. Finish with Goal met: <evidence> or Goal stopped: <gap and reason>.`;
 
-function savedGoal(ctx: ExtensionContext) {
-  const branch = ctx.sessionManager.getBranch();
-  const start = branch.findLastIndex(e => e.type === "custom" && e.customType === key);
+const unavailable = "Cannot reliably restore this goal and its later updates. Start a new goal with /goal <objective>.";
+
+// The state entry marks a branch boundary, not a fallback for the editable
+// start message. Navigating to a start can leave only its marker on the branch.
+function savedGoal({ sessionManager, model }: ExtensionContext) {
+  const branch = sessionManager.getBranch();
+  const marker = branch.findLastIndex(e => e.type === "custom" && e.customType === key);
+  const state = branch[marker];
+  if (state?.type !== "custom" || typeof state.data !== "string") return;
+  const start = branch.findLastIndex(e => e.type === "custom_message" && e.customType === key && e.details === "start");
   const entry = branch[start];
-  if (entry?.type !== "custom" || typeof entry.data !== "string") return;
-  const later = branch.slice(start + 1).flatMap(e => {
-    if (e.type !== "message" || e.message.role !== "user") return [];
-    const text = e.message.content;
-    return typeof text === "string" ? [text] : text.flatMap(c => c.type === "text" ? [c.text] : []);
-  });
-  return { objective: entry.data, later };
+  if (start <= marker || entry.type !== "custom_message" || entry.content !== state.data) return { blocked: true };
+
+  // Pi's active projection omits the archived prefix, including its edits.
+  const edits = new Map<string, ContextEditEntry>();
+  for (let i = start + 1; i < branch.length; i++) {
+    const e = branch[i];
+    if (e.type === "context_edit") edits.set(e.targetId, e);
+  }
+  function text(id: string, original: ContextEditableContent) {
+    const edit = edits.get(id);
+    if (edit?.replacement === null) return null;
+    const content = edit ? edit.replacement?.content : original;
+    if (typeof content === "string") return content;
+    if (!Array.isArray(content)) return;
+    const parts: string[] = [];
+    for (const block of content) {
+      if (block?.type !== "text" || typeof block.text !== "string") return;
+      parts.push(block.text);
+    }
+    return parts.join("\n");
+  }
+
+  const objective = text(entry.id, entry.content);
+  if (!objective?.trim()) return { blocked: true };
+  const blocked = { blocked: true, objective } as const;
+  const cut = branch.findLast(e => e.type === "compaction");
+  const keep = cut ? branch.findIndex(e => e.id === cut.firstKeptEntryId) : 0;
+  if (keep < 0) return blocked;
+  if (start >= keep) return { objective };
+
+  // Cap the entire serialized addition, never clip a possible revocation.
+  const limit = Math.min(11_000, (model?.contextWindow ?? 65536) / 5);
+  let remaining = limit - objective.length;
+  if (remaining < 0) return blocked;
+  const later: string[] = [];
+  for (let i = start + 1; i < keep; i++) {
+    const e = branch[i];
+    // Don't lose a chat correction or elevate custom events to user instructions.
+    if (e.type === "custom_message" && e.customType === "lark" && edits.get(e.id)?.replacement !== null) return blocked;
+    if (e.type !== "message" || e.message.role !== "user") continue;
+    const value = text(e.id, e.message.content);
+    if (value === null) continue;
+    if (value === undefined || value.length + 2 > remaining) return blocked;
+    remaining -= value.length + 2;
+    later.push(value);
+  }
+  const replay = "Earlier goal and later user history: " + JSON.stringify({ objective, later });
+  return replay.length <= limit ? { objective, replay } : blocked;
 }
 
 export default function goal(pi: ExtensionAPI) {
@@ -24,7 +72,12 @@ export default function goal(pi: ExtensionAPI) {
     description: "Set or inspect a goal: /goal [objective | resume | clear] (Esc stops)",
     async handler(args, ctx) {
       const action = args.trim();
-      const saved = savedGoal(ctx);
+      const resume = action === "resume";
+      const saved = !action || resume ? savedGoal(ctx) : undefined;
+      if (saved?.blocked) {
+        ctx.ui.notify(!action && saved.objective ? `${unavailable}\n${saved.objective}` : unavailable, "warning");
+        return;
+      }
       if (!action) {
         ctx.ui.notify(saved
           ? `${run ? "Running · Esc to stop" : "Inactive · /goal resume"} · /goal clear\n${saved.objective}`
@@ -41,7 +94,6 @@ export default function goal(pi: ExtensionAPI) {
         ctx.ui.notify("Steer with a message, or press Esc before setting a new goal.", "warning");
         return;
       }
-      const resume = action === "resume";
       if (resume && !saved) {
         ctx.ui.notify("No goal to resume", "warning");
         return;
@@ -72,12 +124,15 @@ export default function goal(pi: ExtensionAPI) {
   // Keep the contract out of history and restore it even after full compaction.
   pi.on("context", ({ messages }, ctx) => {
     if (!run) return;
-    // Never reissue the old objective as a newer command than the user's corrections.
-    if (!messages.some(m => m.role === "custom" && m.customType === key && m.details === "start")) {
-      const saved = savedGoal(ctx);
-      if (saved) messages.unshift({
-        role: "user", content: "Earlier goal and later user history: " + JSON.stringify(saved), timestamp: 0,
-      });
+    const saved = savedGoal(ctx);
+    if (!saved || saved.blocked) {
+      ctx.abort();
+      ctx.ui.notify(unavailable, "warning");
+      return;
+    }
+    if (saved.replay) {
+      const afterSummary = messages.findLastIndex(m => m.role === "compactionSummary") + 1;
+      messages.splice(afterSummary, 0, { role: "user", content: saved.replay, timestamp: 0 });
     }
     const anchor = messages.findLastIndex(m => m.role === "user" || m.role === "custom" || m.role === "compactionSummary");
     messages.splice(anchor + 1, 0, { role: "user", content: instructions, timestamp: Date.now() });
