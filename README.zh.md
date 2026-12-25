@@ -36,7 +36,7 @@ pi install npm:pi-buff-goal
 | `/goal clear` | 忘记当前分支的目标（不删除历史记录） |
 | **Esc** | 立即停止，不会自行恢复 |
 
-底栏显示 **⚽ Goal** 时可以随时发送修正。停止后仅 `/goal resume` 或新的 `/goal ...` 会再次启动。
+底栏显示 **🎯 Goal** 时可以随时发送修正。停止后仅 `/goal resume` 或新的 `/goal ...` 会再次启动。
 
 ## 运行前须知
 

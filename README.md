@@ -36,7 +36,7 @@ Requires Pi 1.10+.
 | `/goal clear` | Forget the objective on this branch without erasing history |
 | **Esc** | Stop immediately; does not auto-resume |
 
-While **⚽ Goal** appears in the footer, you can send corrections. Only `/goal resume` or a new `/goal ...` starts it again after stopping.
+While **🎯 Goal** appears in the footer, you can send corrections. Only `/goal resume` or a new `/goal ...` starts it again after stopping.
 
 ## Before you run
 
