@@ -19,8 +19,10 @@
 ## 安装
 
 ```bash
-pi install git:github.com/norepfy/pi-goal
+pi install npm:pi-buff-goal
 ```
+
+或使用 Git：`pi install git:github.com/norepfy/pi-goal`。请只选一种来源（`pibuff` 使用 Git）；切换前先在原安装范围执行 `pi remove <旧来源>`。
 
 需要 Pi 1.10+。
 

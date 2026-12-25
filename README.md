@@ -19,8 +19,10 @@ Reference a file when useful: `/goal Implement GOAL.md`.
 ## Install
 
 ```bash
-pi install git:github.com/norepfy/pi-goal
+pi install npm:pi-buff-goal
 ```
+
+Or from Git: `pi install git:github.com/norepfy/pi-goal`. Use one source (`pibuff` uses Git); before switching, run `pi remove <old-source>` in its original scope.
 
 Requires Pi 1.10+.
 
