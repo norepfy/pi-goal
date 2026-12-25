@@ -10,7 +10,7 @@
     "url": "https://github.com/norepfy/pi-goal.git"
   },
   "keywords": ["pi-package"],
-  "files": ["extensions"],
+  "files": ["extensions", "assets", "README.zh.md"],
   "pi": { "extensions": ["./extensions/index.ts"] },
   "peerDependencies": { "@earendil-works/pi-coding-agent": ">=1.10.0" }
 }
