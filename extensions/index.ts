@@ -245,7 +245,8 @@ export default function goal(pi: ExtensionAPI) {
   // after we revoke it, but it no longer owns a goal or a continuation.
   let run: {
     starting?: string; prompt?: AbortController; unwatch?: () => void;
-    checks: number; usedTools?: boolean; errors: Set<string>; reported?: string; stopStatus?: string;
+    checks: number; usedTools?: boolean; reported?: string; stopStatus?: string;
+    operations: Map<string, string>; errors: Set<string>;
     seen: Set<string>; queued?: boolean; corrections: number;
     pending: Set<string>; request?: string; waiting?: string; waitForIdle: () => Promise<void>;
   } | undefined;
@@ -435,7 +436,8 @@ export default function goal(pi: ExtensionAPI) {
         return;
       }
 
-      const current = run = { starting: action, checks: 0, corrections: 0, seen: new Set<string>(), errors: new Set<string>(),
+      const current = run = { starting: action, checks: 0, corrections: 0, seen: new Set<string>(),
+        operations: new Map<string, string>(), errors: new Set<string>(),
         pending, waitForIdle: () => ctx.waitForIdle() };
       if (turn) {
         ctx.ui.setStatus(key, "🎯 Starting");
@@ -489,18 +491,23 @@ export default function goal(pi: ExtensionAPI) {
       return { block: true, terminate: true, reason: "Pending user input predates this goal." };
   });
 
+  // Unlike tool_result, execution events include validation failures,
+  // blocked calls and the final outcome after extension hooks, even nested.
+  pi.on("tool_execution_start", ({ toolCallId, toolName, args }) => {
+    if (!run?.checks || run.waiting) return;
+    const operation = createHash("sha256").update(JSON.stringify([toolName, args])).digest("hex");
+    run.operations.set(toolCallId, operation);
+  });
+  pi.on("tool_execution_end", ({ toolCallId, isError }) => {
+    const operation = run?.operations.get(toolCallId);
+    if (!run || !operation) return;
+    run.operations.delete(toolCallId);
+    if (isError) run.errors.add(operation);
+    else run.errors.delete(operation);
+  });
+
   pi.on("tool_result", (event, ctx) => {
-    if (!run || run.starting || run.waiting) return;
-    // Only a successful retry of the same operation clears its failure.
-    // Keep no inputs, and never execute a retry on the model's behalf.
-    if (event.isError || run.errors.size) {
-      const operation = createHash("sha256").update(JSON.stringify([event.toolName, event.input])).digest("hex");
-      if (event.isError) {
-        run.errors.add(operation);
-        return;
-      }
-      run.errors.delete(operation);
-    }
+    if (!run || run.starting || run.waiting || event.isError) return;
     // Identical calls can process new batches. Count changed observations,
     // not request IDs, command spelling or the host's timing metadata.
     const digest = createHash("sha256").update(event.toolName);
