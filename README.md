@@ -8,7 +8,7 @@
   <a href="README.zh.md">简体中文</a> · <a href="https://github.com/norepfy/pi-buff">pi-buff</a>
 </p>
 
-Give Pi a goal in plain language and let it keep working until it reports evidence or stops for a clear reason—without nudging it to continue.
+Give Pi an outcome in plain language. It keeps working, checks the result against your latest requirements, and tries to fix gaps without waiting for a “continue”.
 
 ```text
 /goal Fix the failing tests and verify the fix
@@ -31,19 +31,23 @@ Requires Pi 1.10+.
 | Command / Key | Action |
 |---|---|
 | `/goal <objective>` | Start a goal. If one is running, choose whether to replace it (default: keep it) |
-| `/goal` | View the current branch's objective |
+| `/goal` | Inspect the objective, pending job or last stop on this branch |
 | `/goal resume` | Resume the current branch's objective |
 | `/goal clear` | Stop and forget the current goal without erasing history |
 | **Esc** | Stop immediately; does not auto-resume |
 
 **One goal at a time.** When you enter `/goal <new objective>`, only an explicit replacement stops the running goal. Enter or Esc at the prompt keeps it. Alternatively, use `/goal clear` followed immediately by `/goal <new objective>` without confirmation or an extra Esc.
 
-While **🎯 Goal** appears in the footer, you can send corrections. Only `/goal resume` or a new `/goal ...` starts it again after stopping.
+Type `/goal ` to discover `resume` and `clear`, or complete a prefix such as `/goal re`. Other text is your objective.
+
+**🎯 Goal** means working. **🎯 Checking** means the agent has been asked to check the whole outcome and repair omissions. A first report of completion or a blocker is not by itself a reason to stop. You can correct the agent throughout. Use **Esc** for an immediate stop. Only an explicit resume or new goal restarts a stopped goal.
+
+**🎯 Waiting** keeps the goal while a required background job runs, without polling the model. With `pi-wake` listening in this session, the agent can wait on a job started with `pi-wake watch --background` or a wake-enabled `agent-delegation` submission. It needs a matching launch receipt and must choose to wait. A matching notification in the same live session reopens work; an unrelated notification does not. You can ask for progress or use `/goal resume` to check early. If a notification is lost, inspect the original job before retrying. Never assume an external action failed just because its reply is missing.
 
 ## Before you run
 
-- **Inactive doesn't mean done:** Automatic continuation has stopped. The agent may have reported a blocker, such as waiting for an external result. A background notification can start another turn without resuming the goal. Verify the actual result and use `/goal resume` if work remains.
-- **Extra paid requests:** An unfinished answer can trigger up to eight continuations, stopping after one without tool activity. These are extra paid requests, not a limit on Pi's ordinary tool turns.
+- **Reports aren't proof.** The same model checks its work. It can still miss a requirement or misjudge a blocker. `/goal` distinguishes reports, errors, interruptions and unverified stops. After reload, only historical signals are available; automatic execution and pending waits don't survive a session change.
+- **Cost:** Even a correct first answer normally incurs a check, possibly with tool calls. There is no fixed total of eight checks. New successful tool output can keep work going. The extension stops adding requests after a check without tool activity or eight consecutive checks without new observations. This is a loop guard, not a budget or proof of progress; changing logs can look like progress. Pi's own tool turns and retries are separate.
 
 <details>
 <summary>Recovery, limits, and oversized drafts</summary>
