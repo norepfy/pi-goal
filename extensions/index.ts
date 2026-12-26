@@ -613,13 +613,14 @@ export default function goal(pi: ExtensionAPI) {
     run.stopStatus = event.outcome === "error" ? "Error" : undefined;
     // A report is a proposal, not an acceptance decision. The first
     // settlement always gets a chance to inspect and repair the result.
-    if (run.request || event.outcome !== "completed" || event.continue) return;
+    // Without a checkpoint Pi drains queued input before its next request.
+    if (run.request || event.outcome !== "completed" || event.continue || ctx.hasPendingMessages()) return;
     // One last look at a disputed result, not a retry of the operation.
     // A new observation resets the stall counter, never this allowance.
     if (run.errors.size) run.blockerClosed = true;
     const reconsider = run.reported === "stopped" && run.checks > 0;
     if (reconsider) {
-      if (run.blockerClosed || run.corrections || run.pending.size || ctx.hasPendingMessages()) return;
+      if (run.blockerClosed || run.corrections || run.pending.size) return;
       const last = event.context.contextMessages.findLast(m => m.role !== "assistant" &&
         !(m.role === "custom" && m.customType === key + ".checkpoint"));
       if (last?.role !== "toolResult" || last.isError || !last.content.some(b => b.type === "text" && b.text.trim())) return;
