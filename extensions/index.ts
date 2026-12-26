@@ -110,10 +110,14 @@ function savedGoal({ sessionManager, model }: ExtensionContext): SavedGoal | und
   const entry = branch[start];
   if (start <= marker || entry.type !== "custom_message" || entry.content !== state.data) return { blocked: true };
 
-  // A correction can outlive the goal. Only carry actual in-run user
-  // changes across goal boundaries, never another objective or idle chat.
+  // Carry only in-run corrections that were in the new goal's starting
+  // context. A fresh goal must not dredge up already archived inputs.
+  const initialCut = branch.findLast((e, i) => i < marker && e.type === "compaction");
+  const floor = initialCut?.type === "compaction"
+    ? branch.findIndex(e => e.id === initialCut.firstKeptEntryId) : 0;
+  if (floor < 0) return { blocked: true };
   const prior = new Set<string>();
-  for (let i = 0; i < marker; i++) {
+  for (let i = floor; i < marker; i++) {
     const e = branch[i];
     if (e.type === "custom" && e.customType === changes && Array.isArray(e.data))
       for (const id of e.data) prior.add(id);
@@ -121,7 +125,7 @@ function savedGoal({ sessionManager, model }: ExtensionContext): SavedGoal | und
 
   // Pi's active projection omits the archived prefix, including its edits.
   const edits = new Map<string, ContextEditEntry>();
-  for (let i = prior.size ? 0 : start + 1; i < branch.length; i++) {
+  for (let i = prior.size ? floor : start + 1; i < branch.length; i++) {
     const e = branch[i];
     if (e.type === "context_edit") edits.set(e.targetId, e);
   }
@@ -145,14 +149,14 @@ function savedGoal({ sessionManager, model }: ExtensionContext): SavedGoal | und
   const cut = branch.findLast(e => e.type === "compaction");
   const keep = cut ? branch.findIndex(e => e.id === cut.firstKeptEntryId) : 0;
   if (keep < 0) return blocked;
-  if (!keep || (!prior.size && start >= keep)) return { objective };
+  if (keep <= floor || (!prior.size && start >= keep)) return { objective };
 
   // Bound work before serialization. Never clip a possible revocation.
   function updates(end: number, limit: number, selected?: Set<string>) {
     let remaining = limit - objective.length;
     if (remaining < 0) return;
     const later: string[] = [];
-    for (let i = selected ? 0 : start + 1; i < end; i++) {
+    for (let i = selected ? floor : start + 1; i < end; i++) {
       const e = branch[i];
       if (selected && !selected.has(e.id)) continue;
       // Don't lose a chat correction or elevate custom events to user instructions.
