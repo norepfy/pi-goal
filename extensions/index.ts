@@ -29,7 +29,7 @@ function tickets(text: string, pending: Set<string>) {
 function waitRequest(answer: string) {
   const last = markdown.lexer(answer.trimEnd()).at(-1);
   if (last?.type === "paragraph")
-    return /(?:^|\n)Goal waiting: ([a-f0-9]+)$/i.exec(prose(last.tokens))?.[1];
+    return /(?:^|\n|[.!?]\s+|[。！？])[ \t]*Goal waiting: ([a-f0-9]+)[.。]?$/i.exec(prose(last.tokens))?.[1];
 }
 
 // Only the assistant's own prose can report completion. Preserve boundaries
