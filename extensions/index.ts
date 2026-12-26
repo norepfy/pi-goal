@@ -7,7 +7,7 @@ const key = "goal";
 const instructions = `Continue worthwhile authorized work. Follow later user changes. Finish with Goal met: <evidence> or Goal stopped: <gap and reason>.`;
 
 const waitHint = " Pending dependency: end with Goal waiting: <wakeId>.";
-const verify = " Verify actual results against every requirement. Fix gaps; don't repeat side effects.";
+const verify = " Check each current requirement against actual results, not the prior report. Inspect missing evidence, finish any authorized work and verify fixes. Do not repeat external actions or poll. Stop only if done or genuinely blocked.";
 const markdown = new Marked();
 
 // Successful foreground job receipts supply correlation IDs, never authority.
