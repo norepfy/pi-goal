@@ -246,7 +246,7 @@ export default function goal(pi: ExtensionAPI) {
   let run: {
     starting?: string; prompt?: AbortController; unwatch?: () => void;
     remaining: number; checking?: boolean; reported?: string; stopStatus?: string;
-    blockerClosed?: boolean; queued?: boolean; corrections: number;
+    blockerClosed?: boolean; corrections: number; usedTools?: boolean;
     operations: Map<string, string>; errors: Set<string>;
     pending: Set<string>; request?: string; waiting?: string; waitForIdle: () => Promise<void>;
   } | undefined;
@@ -469,7 +469,6 @@ export default function goal(pi: ExtensionAPI) {
         }
       }
       run.starting = undefined;
-      run.queued = ctx.hasPendingMessages();
       if (!resume) pi.appendEntry(key, action);
       ctx.ui.setStatus(key, "🎯 Goal");
       let idle: Promise<void> | undefined;
@@ -490,16 +489,17 @@ export default function goal(pi: ExtensionAPI) {
     },
   });
 
-  // A follow-up may be delivered only after the next tool batch. A
-  // replacement or automatic check must not act before a queued correction.
+  // Pi can defer queued input until after the next tool batch. Give it priority
+  // throughout the run, even when a new dependency changes the check phase.
   pi.on("tool_call", (_, ctx) => {
-    if (run && (run.queued || run.checking) && !run.starting && !run.waiting && ctx.hasPendingMessages())
+    if (run && !run.starting && !run.waiting && ctx.hasPendingMessages())
       return { block: true, terminate: true, reason: "Pending input must be processed first." };
   });
 
   function beginStep(current: NonNullable<typeof run>, checking = false) {
     if (!checking) current.blockerClosed = false;
     current.checking = checking;
+    current.usedTools = false;
     current.operations.clear();
     current.errors.clear();
   }
@@ -516,6 +516,7 @@ export default function goal(pi: ExtensionAPI) {
     const operation = run?.operations.get(event.toolCallId);
     if (!run || !operation || run.waiting) return;
     run.operations.delete(event.toolCallId);
+    run.usedTools = true;
     if (event.isError) {
       run.errors.add(operation);
       return;
@@ -585,7 +586,6 @@ export default function goal(pi: ExtensionAPI) {
   // Keep the contract out of history and restore it even after full compaction.
   pi.on("context", ({ messages }, ctx) => {
     if (!run || run.starting || run.waiting) return;
-    if (run.queued && !ctx.hasPendingMessages()) run.queued = false;
     const saved = savedGoal(ctx);
     if (!saved || saved.blocked) {
       ctx.abort();
@@ -605,13 +605,12 @@ export default function goal(pi: ExtensionAPI) {
   pi.on("agent_before_settle", (event, ctx) => {
     if (!run || run.starting || run.waiting) return;
     run.stopStatus = event.outcome === "error" ? "Error" : undefined;
-    // A report is a proposal, not an acceptance decision. The first
-    // settlement always gets a chance to inspect and repair the result.
-    // Without a checkpoint Pi drains queued input before its next request.
+    // Let Pi drain queued input before considering a checkpoint.
     if (run.request || event.outcome !== "completed" || event.continue || ctx.hasPendingMessages()) return;
     if (run.reported === "met" && run.checking && !run.errors.size) return;
     if (run.errors.size) run.blockerClosed = true;
-    if (run.reported === "stopped" && run.corrections) return;
+    // Respect a stop after user input. If work resumed, allow the ordinary check only.
+    if (run.reported === "stopped" && run.corrections && (run.checking || !run.usedTools)) return;
     // At most one additional check against evidence still visible to the model.
     if (run.reported === "stopped" && run.checking) {
       if (run.blockerClosed || run.pending.size) return;
