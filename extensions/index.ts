@@ -266,6 +266,14 @@ export default function goal(pi: ExtensionAPI) {
 
   pi.registerCommand(key, {
     description: "Set or inspect a goal: /goal [objective | resume | clear] (Esc stops)",
+    getArgumentCompletions(prefix) {
+      const input = prefix.trimStart();
+      const items = [
+        { value: "resume", label: "resume", description: "Continue the saved goal" },
+        { value: "clear", label: "clear", description: "Stop and forget this goal" },
+      ].filter(item => item.value.startsWith(input) && item.value !== input);
+      return items.length ? items : null;
+    },
     async handler(args, ctx) {
       const action = args.trim();
       const resume = action === "resume";
