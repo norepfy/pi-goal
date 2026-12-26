@@ -47,7 +47,9 @@ Type `/goal ` to discover `resume` and `clear`, or complete a prefix such as `/g
 ## Before you run
 
 - **Reports aren't proof.** The same model checks its work. It can still miss a requirement or misjudge a blocker. `/goal` distinguishes reports, errors, interruptions and unverified stops. After reload, only historical signals are available; automatic execution and pending waits don't survive a session change.
-- **Cost:** Even a correct first answer normally incurs a check, possibly with tool calls. There is no fixed total of eight checks. New successful tool output can keep work going. A check without tool activity normally ends the run. If the agent reports a blocker despite a recent successful text result, Pi may ask it to reconsider once more. This can cost a request even for a real blocker. It does not retry the operation automatically. Eight consecutive checks without new observations still stop further checks. This is a loop guard, not a budget or proof of progress; changing logs can look like progress. Pi's own tool turns and retries are separate.
+- **Automatic checks:** Each start or explicit `/goal resume` allows **16 extra continuations** by default. Run `PI_GOAL_MAX_CHECKS=32 pi` to choose a different positive integer. Use `/goal` to see how many remain. When another check is needed but none remain, Pi stops without claiming success. Review the work before resuming.
+- **What counts:** Only a continuation requested by pi-goal spends one check. A correct answer normally gets a check too. A blocker can get one further check against visible evidence. Identical tool output doesn't stop a run early; changing logs, corrections and wake notifications don't refill it. An unfinished text-only answer can continue up to the same limit.
+- **Cost:** One check can include many model requests and tool calls. This is not a token, time or spending cap. Pi's own tool turns, retries and incoming messages don't consume checks.
 
 <details>
 <summary>Recovery, limits, and oversized drafts</summary>

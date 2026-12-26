@@ -1,6 +1,6 @@
 {
   "name": "pi-buff-goal",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "type": "module",
   "description": "Pursue a goal until it is verified, blocked or no longer worth pursuing.",
   "license": "SEE LICENSE IN LICENSE",
