@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { setImmediate as yieldToHost } from "node:timers/promises";
 import type { ContextEditEntry, ContextEditableContent, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { getKeybindings, isKeyRelease, Marked, matchesKey, type Token } from "@earendil-works/pi-tui";
@@ -6,6 +7,7 @@ const key = "goal";
 const instructions = `Continue worthwhile authorized work. Follow later user changes. Finish with Goal met: <evidence> or Goal stopped: <gap and reason>.`;
 
 const waitHint = " Pending dependency: end with Goal waiting: <wakeId>.";
+const verify = " Verify actual results against every requirement. Fix gaps; don't repeat side effects.";
 const markdown = new Marked();
 
 // Successful foreground job receipts supply correlation IDs, never authority.
@@ -220,6 +222,7 @@ export default function goal(pi: ExtensionAPI) {
   let run: {
     starting?: string; prompt?: AbortController; unwatch?: () => void;
     checks: number; usedTools: boolean; reported?: string; stopStatus?: string;
+    seen: Set<string>;
     pending: Set<string>; request?: string; waiting?: string; waitForIdle: () => Promise<void>;
   } | undefined;
   // Capture Pi's idle promise at launch. A fresh waitForIdle() can resolve
@@ -390,7 +393,7 @@ export default function goal(pi: ExtensionAPI) {
         return;
       }
 
-      const current = run = { starting: action, checks: 0, usedTools: false,
+      const current = run = { starting: action, checks: 0, usedTools: false, seen: new Set<string>(),
         pending: new Set<string>(), waitForIdle: () => ctx.waitForIdle() };
       if (turn) {
         ctx.ui.setStatus(key, "🎯 Starting");
@@ -436,8 +439,16 @@ export default function goal(pi: ExtensionAPI) {
   });
 
   pi.on("tool_result", (event, ctx) => {
-    if (!run || run.starting || run.waiting || event.isError || event.toolName !== "bash" ||
-        process.env.PI_WAKE_ACTIVE_SESSION !== ctx.sessionManager.getSessionId()) return;
+    if (!run || run.starting || run.waiting || event.isError) return;
+    // Bound repeated checkpoints, not productive work. Don't count IDs,
+    // timing or verbose output as evidence of a new action.
+    const action = createHash("sha256").update(JSON.stringify([event.toolName, event.input])).digest("hex");
+    if (!run.seen.has(action)) {
+      run.seen.add(action);
+      if (run.seen.size > 128) run.seen.delete(run.seen.values().next().value!);
+      if (run.checks) run.checks = 1;
+    }
+    if (event.toolName !== "bash" || process.env.PI_WAKE_ACTIVE_SESSION !== ctx.sessionManager.getSessionId()) return;
     // Codemode emits a bash event per nested call. Its own output is arbitrary
     // script data, and the model-facing bash text may omit earlier records.
     const result = event.structuredContent;
@@ -479,7 +490,10 @@ export default function goal(pi: ExtensionAPI) {
       if (message.role === "user" || (message.role === "custom" && message.customType === "lark")) reset(ctx);
       return;
     }
-    if (message.role === "toolResult") {
+    if (message.role === "user" || (message.role === "custom" && message.customType === "lark")) {
+      run.checks = 0;
+      run.reported = run.request = undefined;
+    } else if (message.role === "toolResult") {
       run.usedTools = true;
     } else if (message.role === "assistant") {
       const answer = answerText(message.content);
@@ -503,14 +517,17 @@ export default function goal(pi: ExtensionAPI) {
       messages.splice(afterSummary, 0, { role: "user", content: saved.replay, timestamp: 0 });
     }
     const anchor = messages.findLastIndex(m => m.role === "user" || m.role === "custom" || m.role === "compactionSummary");
-    messages.splice(anchor + 1, 0, { role: "user", content: run.pending.size ? instructions + waitHint : instructions, timestamp: Date.now() });
+    const content = instructions + (run.pending.size ? waitHint : "") + (run.checks ? verify : "");
+    messages.splice(anchor + 1, 0, { role: "user", content, timestamp: Date.now() });
     return { messages };
   });
 
   pi.on("agent_before_settle", (event, ctx) => {
     if (!run || run.starting || run.waiting) return;
     run.stopStatus = event.outcome === "error" ? "Error" : undefined;
-    if (run.request || run.reported || event.outcome !== "completed" || event.continue) return;
+    // A report is a proposal, not an acceptance decision. The first
+    // settlement always gets a chance to inspect and repair the result.
+    if (run.request || (run.reported && run.checks) || event.outcome !== "completed" || event.continue) return;
     if (run.checks >= 8 || (run.checks > 0 && !run.usedTools)) {
       run.stopStatus = unverified + (run.checks >= 8 ? ": continuation limit" : ": no tool activity");
       ctx.ui.notify(run.stopStatus + ". Inspect with /goal.", "warning");
@@ -518,6 +535,7 @@ export default function goal(pi: ExtensionAPI) {
     }
     run.checks++;
     run.usedTools = false;
+    ctx.ui.setStatus(key, "🎯 Checking");
     return {
       entries: [...event.entries, {
         type: "custom_message", customType: key + ".checkpoint", content: "Goal checkpoint", display: false,
