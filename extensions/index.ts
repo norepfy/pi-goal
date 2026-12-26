@@ -403,18 +403,32 @@ export default function goal(pi: ExtensionAPI) {
   pi.on("before_agent_start", (event, ctx) => {
     if (!run?.waiting || event.messageType !== "custom" || event.message.customType !== "pi-wake") return;
     const receipt = event.message.details as { session?: string; keys?: string[] } | undefined;
-    if (receipt?.session !== ctx.sessionManager.getSessionId() || !Array.isArray(receipt.keys) ||
-        !receipt.keys.includes("event:" + run.waiting + ".json")) return;
+    if (receipt?.session !== ctx.sessionManager.getSessionId() || !Array.isArray(receipt.keys)) return;
+
+    // Any outstanding job can arrive first. Consume the whole matching
+    // subset once, leaving other jobs available for the next explicit wait.
+    const keys = new Set(receipt.keys);
+    const count = run.pending.size;
+    for (const id of run.pending) if (keys.has("event:" + id + ".json")) run.pending.delete(id);
+    if (run.pending.size === count) return;
+
+    turn = run.waitForIdle();
     run.unwatch?.();
     run.unwatch = undefined;
     run.waiting = undefined;
+    run.checks = 0;
     run.usedTools = false;
     ctx.ui.setStatus(key, "🎯 Goal");
   });
 
-  pi.on("message_end", ({ message }) => {
-    if (!run || run.starting || run.waiting) return;
-    if (!turn && message.role === "custom" && message.customType === "pi-wake") turn = run.waitForIdle();
+  pi.on("message_end", ({ message }, ctx) => {
+    if (!run || run.starting) return;
+    if (run.waiting) {
+      // User input can revoke permission, including steering during an
+      // unrelated turn. Don't guess which messages are safe to ignore.
+      if (message.role === "user" || (message.role === "custom" && message.customType === "lark")) reset(ctx);
+      return;
+    }
     if (message.role === "toolResult") {
       run.usedTools = true;
     } else if (message.role === "assistant") {
@@ -480,7 +494,6 @@ export default function goal(pi: ExtensionAPI) {
     if (!aborted && run.request) {
       run.waiting = run.request;
       run.request = undefined;
-      run.pending.clear();
       run.unwatch = watchStop(ctx);
       ctx.ui.setStatus(key, "🎯 Waiting");
     } else reset(ctx, "finished");
