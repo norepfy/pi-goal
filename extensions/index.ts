@@ -57,6 +57,17 @@ export function reportKind(answer: string) {
   }
 }
 
+function answerText(content: readonly { type: string; text?: string }[]) {
+  return content.filter(c => c.type === "text").map(c => c.text).join("\n");
+}
+
+const unverified = "Stopped without verification";
+function reportStatus(kind?: string) {
+  if (kind === "met") return "Completion reported (not verified)";
+  if (kind === "stopped") return "Blocker or stop reported";
+  return unverified;
+}
+
 const unavailable = "Cannot reliably restore this goal and its later updates. Start a new goal with /goal <objective>.";
 
 const legacyUnits = 11_000;
@@ -208,12 +219,46 @@ export default function goal(pi: ExtensionAPI) {
   // after we revoke it, but it no longer owns a goal or a continuation.
   let run: {
     starting?: string; prompt?: AbortController; unwatch?: () => void;
-    checks: number; usedTools: boolean; reported: boolean;
+    checks: number; usedTools: boolean; reported?: string; stopStatus?: string;
     pending: Set<string>; request?: string; waiting?: string; waitForIdle: () => Promise<void>;
   } | undefined;
   // Capture Pi's idle promise at launch. A fresh waitForIdle() can resolve
   // mid-agent_settled, before earlier extensions finish handling the old turn.
   let turn: Promise<void> | undefined;
+
+  // Display only. A stop belongs to its leaf and descendants, never a
+  // sibling of that leaf or a later attempt at the same objective.
+  let lastStop: { session: string; leaf: string; status: string } | undefined;
+  function remember(ctx: ExtensionContext, status: string) {
+    const leaf = ctx.sessionManager.getLeafId();
+    if (leaf) lastStop = { session: ctx.sessionManager.getSessionId(), leaf, status };
+  }
+
+  function inactive({ sessionManager }: ExtensionContext) {
+    const branch = sessionManager.getBranch();
+    const start = branch.findLastIndex(e => e.type === "custom_message" && e.customType === key);
+    if (start < 0) return unverified;
+    const stop = lastStop;
+    const leaf = stop && stop.session === sessionManager.getSessionId()
+      ? branch.findLastIndex(e => e.id === stop.leaf) : -1;
+    if (branch.slice(Math.max(start, leaf) + 1).some(e => e.type === "context_edit")) return unverified;
+    if (stop && leaf >= start) return stop.status;
+
+    // After reload, only describe the initial exchange. Later user messages
+    // and external events might have launched entirely unrelated turns.
+    let status = unverified;
+    for (const e of branch.slice(start + 1)) {
+      if (e.type === "custom_message" && e.customType !== key + ".checkpoint") break;
+      if (e.type !== "message") continue;
+      const m = e.message;
+      if (m.role === "user") break;
+      if (m.role !== "assistant") continue;
+      if (m.stopReason === "error") status = "Error";
+      else if (m.stopReason === "aborted") status = "Aborted";
+      else status = m.stopReason === "stop" ? reportStatus(reportKind(answerText(m.content))) : unverified;
+    }
+    return status;
+  }
 
   function reset(ctx: ExtensionContext, reason?: string) {
     const old = run;
@@ -233,7 +278,10 @@ export default function goal(pi: ExtensionAPI) {
   // Pi drains input, then waits for the turn, then runs shutdown hooks in
   // order. An earlier hook can still be busy when the old turn settles.
   function watchStop(ctx: ExtensionContext) {
-    const stop = () => reset(ctx);
+    const stop = () => {
+      if (run?.waiting) remember(ctx, "Aborted");
+      reset(ctx);
+    };
     let lastClear = 0;
     const input = ctx.mode === "tui" && ctx.ui.onTerminalInput(data => {
       if (run?.prompt || isKeyRelease(data)) return;
@@ -292,8 +340,10 @@ export default function goal(pi: ExtensionAPI) {
         return;
       }
       if (!action) {
+        const status = run?.waiting ? `Waiting for ${run.waiting} · Esc to stop or /goal resume`
+          : run ? "Running · Esc to stop" : saved ? `${inactive(ctx)} · /goal resume` : undefined;
         ctx.ui.notify(saved
-          ? `${run?.waiting ? "Waiting · Esc to stop or /goal resume" : run ? "Running · Esc to stop" : "Inactive · /goal resume"} · /goal clear\n${saved.objective}`
+          ? `${status} · /goal clear\n${saved.objective}`
           : "Set a goal with /goal <objective>", "info");
         return;
       }
@@ -340,7 +390,7 @@ export default function goal(pi: ExtensionAPI) {
         return;
       }
 
-      const current = run = { starting: action, checks: 0, usedTools: false, reported: false,
+      const current = run = { starting: action, checks: 0, usedTools: false,
         pending: new Set<string>(), waitForIdle: () => ctx.waitForIdle() };
       if (turn) {
         ctx.ui.setStatus(key, "🎯 Starting");
@@ -432,8 +482,8 @@ export default function goal(pi: ExtensionAPI) {
     if (message.role === "toolResult") {
       run.usedTools = true;
     } else if (message.role === "assistant") {
-      const answer = message.content.filter(c => c.type === "text").map(c => c.text).join("\n");
-      run.reported = message.stopReason === "stop" && !!reportKind(answer);
+      const answer = answerText(message.content);
+      run.reported = message.stopReason === "stop" ? reportKind(answer) : undefined;
       const id = !run.reported && message.stopReason === "stop" && run.pending.size && waitRequest(answer);
       run.request = id && run.pending.has(id) ? id : undefined;
     }
@@ -458,9 +508,12 @@ export default function goal(pi: ExtensionAPI) {
   });
 
   pi.on("agent_before_settle", (event, ctx) => {
-    if (!run || run.starting || run.waiting || run.request || run.reported || event.outcome !== "completed" || event.continue) return;
+    if (!run || run.starting || run.waiting) return;
+    run.stopStatus = event.outcome === "error" ? "Error" : undefined;
+    if (run.request || run.reported || event.outcome !== "completed" || event.continue) return;
     if (run.checks >= 8 || (run.checks > 0 && !run.usedTools)) {
-      ctx.ui.notify("Goal unverified: continuation limit or no tool activity. Inspect with /goal.", "warning");
+      run.stopStatus = unverified + (run.checks >= 8 ? ": continuation limit" : ": no tool activity");
+      ctx.ui.notify(run.stopStatus + ". Inspect with /goal.", "warning");
       return;
     }
     run.checks++;
@@ -496,6 +549,9 @@ export default function goal(pi: ExtensionAPI) {
       run.request = undefined;
       run.unwatch = watchStop(ctx);
       ctx.ui.setStatus(key, "🎯 Waiting");
-    } else reset(ctx, "finished");
+    } else {
+      remember(ctx, aborted ? "Aborted" : run.stopStatus ?? reportStatus(run.reported));
+      reset(ctx, "finished");
+    }
   });
 }
