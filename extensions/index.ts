@@ -91,7 +91,11 @@ function serialize(objective: string, later: string[], budget: ReturnType<typeof
   const replay = "Earlier goal and later user history: " + JSON.stringify({ objective, later });
   // Keep the old allowance for multibyte text. Only expand it for inputs
   // whose entire UTF-8 representation (including escaping) fits.
-  if (replay.length <= budget.units || Buffer.byteLength(replay) <= budget.bytes) return replay;
+  if (fits(replay, budget)) return replay;
+}
+
+function fits(replay: string, budget: ReturnType<typeof replayBudget>) {
+  return replay.length <= budget.units || Buffer.byteLength(replay) <= budget.bytes;
 }
 
 // The state entry marks a branch boundary, not a fallback for the editable
@@ -105,9 +109,18 @@ function savedGoal({ sessionManager, model }: ExtensionContext): SavedGoal | und
   const entry = branch[start];
   if (start <= marker || entry.type !== "custom_message" || entry.content !== state.data) return { blocked: true };
 
+  // A correction can span an immediate replacement. Keep previous user
+  // constraints separate from the new objective; never replay the old goal.
+  const boundary = branch.findLastIndex((e, i) => i < marker && e.type === "custom" && e.customType === key);
+  const previous = branch[boundary];
+  const prior = previous?.type === "custom" && previous.data === false
+    ? branch.findLastIndex((e, i) => i < boundary && e.type === "custom_message" && e.customType === key && e.details === "start")
+    : start;
+  if (prior < 0) return { blocked: true };
+
   // Pi's active projection omits the archived prefix, including its edits.
   const edits = new Map<string, ContextEditEntry>();
-  for (let i = start + 1; i < branch.length; i++) {
+  for (let i = prior + 1; i < branch.length; i++) {
     const e = branch[i];
     if (e.type === "context_edit") edits.set(e.targetId, e);
   }
@@ -131,14 +144,14 @@ function savedGoal({ sessionManager, model }: ExtensionContext): SavedGoal | und
   const cut = branch.findLast(e => e.type === "compaction");
   const keep = cut ? branch.findIndex(e => e.id === cut.firstKeptEntryId) : 0;
   if (keep < 0) return blocked;
-  if (start >= keep) return { objective };
+  if (prior >= keep) return { objective };
 
   // Bound work before serialization. Never clip a possible revocation.
-  function updates(end: number, limit: number) {
+  function updates(end: number, limit: number, from = start) {
     let remaining = limit - objective.length;
     if (remaining < 0) return;
     const later: string[] = [];
-    for (let i = start + 1; i < end; i++) {
+    for (let i = from + 1; i < end; i++) {
       const e = branch[i];
       // Don't lose a chat correction or elevate custom events to user instructions.
       if (e.type === "custom_message" && e.customType === "lark" && edits.get(e.id)?.replacement !== null) return;
@@ -153,9 +166,14 @@ function savedGoal({ sessionManager, model }: ExtensionContext): SavedGoal | und
   }
 
   const budget = replayBudget(model);
+  const before = prior < start ? updates(Math.min(boundary, keep), budget.bytes, prior) : [];
+  if (!before) return blocked;
+  const history = before.length ? "Prior user constraints, not new grants: " + JSON.stringify(before) + "\n" : "";
+  if (start >= keep && !history) return { objective };
   const later = updates(keep, budget.bytes);
-  const replay = later && serialize(objective, later, budget);
-  if (replay) return { objective, replay };
+  const replay = start >= keep ? "" : later && serialize(objective, later, budget);
+  if (replay !== undefined && fits(history + replay, budget)) return { objective, replay: history + replay };
+  if (history) return blocked;
 
   // A new goal moves the start boundary past the retained tail too. Only
   // collect this full draft on explicit review, never in the context hook.
@@ -221,8 +239,8 @@ export default function goal(pi: ExtensionAPI) {
   // after we revoke it, but it no longer owns a goal or a continuation.
   let run: {
     starting?: string; prompt?: AbortController; unwatch?: () => void;
-    checks: number; usedTools: boolean; reported?: string; stopStatus?: string;
-    seen: Set<string>;
+    checks: number; tool?: "success" | "error"; reported?: string; stopStatus?: string;
+    seen: Set<string>; queued?: boolean; corrected?: boolean;
     pending: Set<string>; request?: string; waiting?: string; waitForIdle: () => Promise<void>;
   } | undefined;
   // Capture Pi's idle promise at launch. A fresh waitForIdle() can resolve
@@ -273,8 +291,11 @@ export default function goal(pi: ExtensionAPI) {
 
   function clear(ctx: ExtensionContext) {
     const abort = run && !run.starting && !run.waiting && !ctx.isIdle();
+    // Neither marker grants execution. Distinguish interruption after a
+    // correction so a subsequent cut cannot silently drop that correction.
+    const interrupted = run?.corrected;
     reset(ctx);
-    pi.appendEntry(key, null);
+    pi.appendEntry(key, interrupted ? false : null);
     if (abort) ctx.abort();
   }
 
@@ -367,6 +388,7 @@ export default function goal(pi: ExtensionAPI) {
         ctx.ui.notify("Pi is busy. No goal was changed.", "warning");
         return;
       }
+      const pending = run?.waiting && resume ? run.pending : new Set<string>();
       if (run?.waiting && resume) reset(ctx);
       if (run && !resume && ctx.hasUI) {
         // Pi's confirm() defaults to Yes. Keep the safe choice first instead.
@@ -393,8 +415,8 @@ export default function goal(pi: ExtensionAPI) {
         return;
       }
 
-      const current = run = { starting: action, checks: 0, usedTools: false, seen: new Set<string>(),
-        pending: new Set<string>(), waitForIdle: () => ctx.waitForIdle() };
+      const current = run = { starting: action, checks: 0, seen: new Set<string>(),
+        pending, waitForIdle: () => ctx.waitForIdle() };
       if (turn) {
         ctx.ui.setStatus(key, "🎯 Starting");
         run.unwatch = watchStop(ctx);
@@ -418,6 +440,7 @@ export default function goal(pi: ExtensionAPI) {
         }
       }
       run.starting = undefined;
+      run.queued = ctx.hasPendingMessages();
       if (!resume) pi.appendEntry(key, action);
       ctx.ui.setStatus(key, "🎯 Goal");
       let idle: Promise<void> | undefined;
@@ -438,13 +461,23 @@ export default function goal(pi: ExtensionAPI) {
     },
   });
 
+  // RPC follow-ups from before a replacement are normally delivered only
+  // after the first tool batch. Give Pi a chance to drain them *before*
+  // letting a new goal act under possibly withdrawn permission.
+  pi.on("tool_call", (_, ctx) => {
+    if (run?.queued && !run.starting && !run.waiting && ctx.hasPendingMessages())
+      return { block: true, terminate: true, reason: "Pending user input predates this goal." };
+  });
+
   pi.on("tool_result", (event, ctx) => {
     if (!run || run.starting || run.waiting || event.isError) return;
-    // Bound repeated checkpoints, not productive work. Don't count IDs,
-    // timing or verbose output as evidence of a new action.
-    const action = createHash("sha256").update(JSON.stringify([event.toolName, event.input])).digest("hex");
-    if (!run.seen.has(action)) {
-      run.seen.add(action);
+    // Identical calls can process new batches. Count changed observations,
+    // not request IDs, command spelling or the host's timing metadata.
+    const digest = createHash("sha256").update(event.toolName);
+    for (const block of event.content) digest.update(block.type === "text" ? block.text : block.data);
+    const observation = digest.digest("hex");
+    if (!run.seen.has(observation)) {
+      run.seen.add(observation);
       if (run.seen.size > 128) run.seen.delete(run.seen.values().next().value!);
       if (run.checks) run.checks = 1;
     }
@@ -452,11 +485,13 @@ export default function goal(pi: ExtensionAPI) {
     // Codemode emits a bash event per nested call. Its own output is arbitrary
     // script data, and the model-facing bash text may omit earlier records.
     const result = event.structuredContent;
+    const before = run.pending.size;
     if (result && typeof result === "object" && "output" in result && typeof result.output === "string") {
       tickets(result.output, run.pending);
-      return;
+    } else {
+      for (const block of event.content) if (block.type === "text") tickets(block.text, run.pending);
     }
-    for (const block of event.content) if (block.type === "text") tickets(block.text, run.pending);
+    if (run.pending.size > before) run.checks = 0;
   });
 
   // Bind to the actual trigger, not a quoted event, a timer, or a message
@@ -473,28 +508,36 @@ export default function goal(pi: ExtensionAPI) {
     for (const id of run.pending) if (keys.has("event:" + id + ".json")) run.pending.delete(id);
     if (run.pending.size === count) return;
 
+    leaveWait(ctx);
+  });
+
+  function leaveWait(ctx: ExtensionContext) {
+    if (!run?.waiting) return;
     turn = run.waitForIdle();
     run.unwatch?.();
     run.unwatch = undefined;
     run.waiting = undefined;
     run.checks = 0;
-    run.usedTools = false;
+    run.corrected = false;
+    run.tool = undefined;
     ctx.ui.setStatus(key, "🎯 Goal");
-  });
+  }
 
   pi.on("message_end", ({ message }, ctx) => {
     if (!run || run.starting) return;
-    if (run.waiting) {
-      // User input can revoke permission, including steering during an
-      // unrelated turn. Don't guess which messages are safe to ignore.
-      if (message.role === "user" || (message.role === "custom" && message.customType === "lark")) reset(ctx);
+    if (message.role === "user" || (message.role === "custom" && message.customType === "lark")) {
+      // Re-evaluate the wait under the new instructions. Never infer
+      // consent from silence or blindly drop the job on a status question.
+      leaveWait(ctx);
+      run.checks = 0;
+      run.corrected = true;
+      run.tool = undefined;
+      run.reported = run.request = undefined;
       return;
     }
-    if (message.role === "user" || (message.role === "custom" && message.customType === "lark")) {
-      run.checks = 0;
-      run.reported = run.request = undefined;
-    } else if (message.role === "toolResult") {
-      run.usedTools = true;
+    if (run.waiting) return;
+    if (message.role === "toolResult") {
+      run.tool = message.isError ? "error" : "success";
     } else if (message.role === "assistant") {
       const answer = answerText(message.content);
       run.reported = message.stopReason === "stop" ? reportKind(answer) : undefined;
@@ -506,6 +549,7 @@ export default function goal(pi: ExtensionAPI) {
   // Keep the contract out of history and restore it even after full compaction.
   pi.on("context", ({ messages }, ctx) => {
     if (!run || run.starting || run.waiting) return;
+    if (run.queued && !ctx.hasPendingMessages()) run.queued = false;
     const saved = savedGoal(ctx);
     if (!saved || saved.blocked) {
       ctx.abort();
@@ -527,14 +571,17 @@ export default function goal(pi: ExtensionAPI) {
     run.stopStatus = event.outcome === "error" ? "Error" : undefined;
     // A report is a proposal, not an acceptance decision. The first
     // settlement always gets a chance to inspect and repair the result.
-    if (run.request || (run.reported && run.checks) || event.outcome !== "completed" || event.continue) return;
-    if (run.checks >= 8 || (run.checks > 0 && !run.usedTools)) {
+    if (run.request || event.outcome !== "completed" || event.continue) return;
+    // Respect a stop in direct response to an updated user instruction.
+    if (run.reported === "stopped" && (run.checks || (run.corrected && !run.tool))) return;
+    if (run.reported === "met" && run.checks && run.tool !== "error") return;
+    if (run.checks >= 8 || (run.checks > 0 && !run.tool)) {
       run.stopStatus = unverified + (run.checks >= 8 ? ": continuation limit" : ": no tool activity");
       ctx.ui.notify(run.stopStatus + ". Inspect with /goal.", "warning");
       return;
     }
     run.checks++;
-    run.usedTools = false;
+    run.tool = undefined;
     ctx.ui.setStatus(key, "🎯 Checking");
     return {
       entries: [...event.entries, {
