@@ -245,10 +245,9 @@ export default function goal(pi: ExtensionAPI) {
   // after we revoke it, but it no longer owns a goal or a continuation.
   let run: {
     starting?: string; prompt?: AbortController; unwatch?: () => void;
-    checks: number; usedTools?: boolean; reported?: string; stopStatus?: string;
-    blockerClosed?: boolean;
+    remaining: number; checking?: boolean; reported?: string; stopStatus?: string;
+    blockerClosed?: boolean; queued?: boolean; corrections: number;
     operations: Map<string, string>; errors: Set<string>;
-    seen: Set<string>; queued?: boolean; corrections: number;
     pending: Set<string>; request?: string; waiting?: string; waitForIdle: () => Promise<void>;
   } | undefined;
   // Capture Pi's idle promise at launch. A fresh waitForIdle() can resolve
@@ -388,8 +387,9 @@ export default function goal(pi: ExtensionAPI) {
       if (!action) {
         const status = run?.waiting ? `Waiting for ${run.waiting} · Esc to stop or /goal resume`
           : run ? "Running · Esc to stop" : saved ? `${inactive(ctx)} · /goal resume` : undefined;
+        const budget = run ? " · Auto-checks left: " + run.remaining : "";
         ctx.ui.notify(saved
-          ? `${status} · /goal clear\n${saved.objective}`
+          ? `${status}${budget} · /goal clear\n${saved.objective}`
           : "Set a goal with /goal <objective>", "info");
         return;
       }
@@ -404,6 +404,12 @@ export default function goal(pi: ExtensionAPI) {
       }
       if (!ctx.model) {
         ctx.ui.notify("Select a model before starting a goal.", "warning");
+        return;
+      }
+      const limit = process.env.PI_GOAL_MAX_CHECKS ?? "16";
+      const remaining = Number(limit);
+      if (!/^[1-9]\d*$/.test(limit) || !Number.isSafeInteger(remaining)) {
+        ctx.ui.notify("PI_GOAL_MAX_CHECKS must be a positive integer. No goal was changed.", "warning");
         return;
       }
       if (run?.waiting && !ctx.isIdle()) {
@@ -437,7 +443,7 @@ export default function goal(pi: ExtensionAPI) {
         return;
       }
 
-      const current = run = { starting: action, checks: 0, corrections: 0, seen: new Set<string>(),
+      const current = run = { starting: action, remaining, corrections: 0,
         operations: new Map<string, string>(), errors: new Set<string>(),
         pending, waitForIdle: () => ctx.waitForIdle() };
       if (turn) {
@@ -487,14 +493,13 @@ export default function goal(pi: ExtensionAPI) {
   // A follow-up may be delivered only after the next tool batch. A
   // replacement or automatic check must not act before a queued correction.
   pi.on("tool_call", (_, ctx) => {
-    if (run && (run.queued || run.checks) && !run.starting && !run.waiting && ctx.hasPendingMessages())
+    if (run && (run.queued || run.checking) && !run.starting && !run.waiting && ctx.hasPendingMessages())
       return { block: true, terminate: true, reason: "Pending input must be processed first." };
   });
 
-  function beginStep(current: NonNullable<typeof run>, checks = 0) {
-    if (!checks) current.blockerClosed = false;
-    current.checks = checks;
-    current.usedTools = false;
+  function beginStep(current: NonNullable<typeof run>, checking = false) {
+    if (!checking) current.blockerClosed = false;
+    current.checking = checking;
     current.operations.clear();
     current.errors.clear();
   }
@@ -511,23 +516,11 @@ export default function goal(pi: ExtensionAPI) {
     const operation = run?.operations.get(event.toolCallId);
     if (!run || !operation || run.waiting) return;
     run.operations.delete(event.toolCallId);
-    run.usedTools = true;
     if (event.isError) {
       run.errors.add(operation);
       return;
     }
     run.errors.delete(operation);
-    const content: ToolResultEvent["content"] = event.result.content ?? [];
-    // Identical calls can process new batches. Count changed observations,
-    // not request IDs, command spelling or the host's timing metadata.
-    const digest = createHash("sha256").update(event.toolName);
-    for (const block of content) digest.update(block.type === "text" ? block.text : block.data);
-    const observation = digest.digest("hex");
-    if (!run.seen.has(observation)) {
-      run.seen.add(observation);
-      if (run.seen.size > 128) run.seen.delete(run.seen.values().next().value!);
-      if (run.checks) run.checks = 1;
-    }
     if (event.toolName !== "bash" || process.env.PI_WAKE_ACTIVE_SESSION !== ctx.sessionManager.getSessionId()) return;
     // Codemode emits a bash event per nested call. Its own output is arbitrary
     // script data, and the model-facing bash text may omit earlier records.
@@ -536,9 +529,10 @@ export default function goal(pi: ExtensionAPI) {
     if (result && typeof result === "object" && "output" in result && typeof result.output === "string") {
       tickets(result.output, run.pending);
     } else {
+      const content: ToolResultEvent["content"] = event.result.content ?? [];
       for (const block of content) if (block.type === "text") tickets(block.text, run.pending);
     }
-    if (run.pending.size > before) run.checks = 0;
+    if (run.pending.size > before) run.checking = false;
   });
 
   // Bind to the actual trigger, not a quoted event, a timer, or a message
@@ -603,7 +597,7 @@ export default function goal(pi: ExtensionAPI) {
       messages.splice(afterSummary, 0, { role: "user", content: saved.replay, timestamp: 0 });
     }
     const anchor = messages.findLastIndex(m => m.role === "user" || m.role === "custom" || m.role === "compactionSummary");
-    const content = instructions + (run.pending.size ? waitHint : "") + (run.checks ? verify : "");
+    const content = instructions + (run.pending.size ? waitHint : "") + (run.checking ? verify : "");
     messages.splice(anchor + 1, 0, { role: "user", content, timestamp: Date.now() });
     return { messages };
   });
@@ -615,25 +609,26 @@ export default function goal(pi: ExtensionAPI) {
     // settlement always gets a chance to inspect and repair the result.
     // Without a checkpoint Pi drains queued input before its next request.
     if (run.request || event.outcome !== "completed" || event.continue || ctx.hasPendingMessages()) return;
-    // One last look at a disputed result, not a retry of the operation.
-    // A new observation resets the stall counter, never this allowance.
+    if (run.reported === "met" && run.checking && !run.errors.size) return;
     if (run.errors.size) run.blockerClosed = true;
-    const reconsider = run.reported === "stopped" && run.checks > 0;
-    if (reconsider) {
-      if (run.blockerClosed || run.corrections || run.pending.size) return;
+    if (run.reported === "stopped" && run.corrections) return;
+    // At most one additional check against evidence still visible to the model.
+    if (run.reported === "stopped" && run.checking) {
+      if (run.blockerClosed || run.pending.size) return;
       const last = event.context.contextMessages.findLast(m => m.role !== "assistant" &&
         !(m.role === "custom" && m.customType === key + ".checkpoint"));
       if (last?.role !== "toolResult" || last.isError || !last.content.some(b => b.type === "text" && b.text.trim())) return;
       run.blockerClosed = true;
-    } else if (run.reported === "stopped" && run.corrections && !run.usedTools) return;
-    if (run.reported === "met" && run.checks && !run.errors.size) return;
-    if (run.checks >= 8 || (run.checks > 0 && !run.usedTools && !reconsider)) {
-      run.stopStatus = unverified + (run.checks >= 8 ? ": continuation limit" : ": no tool activity");
-      ctx.ui.notify(run.stopStatus + ". Inspect with /goal.", "warning");
+    }
+    // Only a new /goal or explicit resume funds checks. Never infer progress from tool output.
+    if (!run.remaining) {
+      run.stopStatus = unverified + ": automatic check budget exhausted";
+      ctx.ui.notify(run.stopStatus + ". Use /goal resume to continue.", "warning");
       return;
     }
-    beginStep(run, run.checks + 1);
-    ctx.ui.setStatus(key, "🎯 Checking");
+    run.remaining--;
+    beginStep(run, true);
+    ctx.ui.setStatus(key, `🎯 Checking · ${run.remaining} left`);
     return {
       entries: [...event.entries, {
         type: "custom_message", customType: key + ".checkpoint", content: "Goal checkpoint", display: false,
