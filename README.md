@@ -30,11 +30,13 @@ Requires Pi 1.10+.
 
 | Command / Key | Action |
 |---|---|
-| `/goal <objective>` | Start pursuing the objective immediately |
+| `/goal <objective>` | Start a goal. If one is running, choose whether to replace it (default: keep it) |
 | `/goal` | View the current branch's objective |
 | `/goal resume` | Resume the current branch's objective |
-| `/goal clear` | Forget the objective on this branch without erasing history |
+| `/goal clear` | Stop and forget the current goal without erasing history |
 | **Esc** | Stop immediately; does not auto-resume |
+
+**One goal at a time.** When you enter `/goal <new objective>`, only an explicit replacement stops the running goal. Enter or Esc at the prompt keeps it. Alternatively, use `/goal clear` followed immediately by `/goal <new objective>` without confirmation or an extra Esc.
 
 While **🎯 Goal** appears in the footer, you can send corrections. Only `/goal resume` or a new `/goal ...` starts it again after stopping.
 

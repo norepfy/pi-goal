@@ -1,4 +1,6 @@
+import { setImmediate as yieldToHost } from "node:timers/promises";
 import type { ContextEditEntry, ContextEditableContent, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { getKeybindings, isKeyRelease, matchesKey } from "@earendil-works/pi-tui";
 
 const key = "goal";
 const instructions = `Continue worthwhile authorized work. Follow later user changes. Finish with Goal met: <evidence> or Goal stopped: <gap and reason>.`;
@@ -150,14 +152,75 @@ async function review(ctx: ExtensionContext, draft: string) {
 }
 
 export default function goal(pi: ExtensionAPI) {
-  // Only the objective survives navigation. Permission to continue belongs to one Pi run.
-  let run: { checks: number; usedTools: boolean; reported: boolean } | undefined;
+  // Only one goal owns execution. An old Pi turn can still be unwinding
+  // after we revoke it, but it no longer owns a goal or a continuation.
+  let run: {
+    starting?: string; prompt?: AbortController; unwatch?: () => void;
+    checks: number; usedTools: boolean; reported: boolean;
+  } | undefined;
+  // Capture Pi's idle promise at launch. A fresh waitForIdle() can resolve
+  // mid-agent_settled, before earlier extensions finish handling the old turn.
+  let turn: Promise<void> | undefined;
+
+  function reset(ctx: ExtensionContext, reason?: string) {
+    const old = run;
+    run = undefined;
+    old?.unwatch?.();
+    old?.prompt?.abort(reason);
+    ctx.ui.setStatus(key, undefined);
+  }
+
+  function clear(ctx: ExtensionContext) {
+    const abort = run && !run.starting && !ctx.isIdle();
+    reset(ctx);
+    pi.appendEntry(key, null);
+    if (abort) ctx.abort();
+  }
+
+  // Pi drains input, then waits for the turn, then runs shutdown hooks in
+  // order. An earlier hook can still be busy when the old turn settles.
+  function watchStop(ctx: ExtensionContext) {
+    const stop = () => reset(ctx);
+    let lastClear = 0;
+    const input = ctx.mode === "tui" && ctx.ui.onTerminalInput(data => {
+      if (run?.prompt || isKeyRelease(data)) return;
+      // During terminal drain, stdin hasn't paused yet.
+      const keys = getKeybindings();
+      if (keys.matches(data, "app.clear")) {
+        const now = Date.now();
+        if (now - lastClear < 500) stop();
+        lastClear = now;
+      } else if (matchesKey(data, "escape")
+        || (keys.matches(data, "app.exit") && !ctx.ui.getEditorText())
+        || (keys.matches(data, "tui.input.submit") && ctx.ui.getEditorText().trim() === "/quit")) stop();
+      return undefined;
+    });
+    // Never take over a signal's default action in an embedded host.
+    const signals = (["SIGTERM", "SIGHUP", "SIGBREAK"] as const).filter(s => process.listenerCount(s));
+    for (const signal of signals) process.on(signal, stop);
+    const closed = ctx.mode === "tui" ? "pause" : "end";
+    process.stdin.on(closed, stop);
+    return () => {
+      if (input) input();
+      process.stdin.off(closed, stop);
+      for (const signal of signals) process.off(signal, stop);
+    };
+  }
+
+  function interruptSwitch(_: unknown, ctx: ExtensionContext) {
+    if (run?.starting) reset(ctx);
+    else run?.prompt?.abort();
+  }
 
   pi.registerCommand(key, {
     description: "Set or inspect a goal: /goal [objective | resume | clear] (Esc stops)",
     async handler(args, ctx) {
       const action = args.trim();
       const resume = action === "resume";
+      if (run?.starting && !action) {
+        ctx.ui.notify(`Starting · Esc to stop\n${run.starting}`, "info");
+        return;
+      }
       const saved = !action || resume ? savedGoal(ctx) : undefined;
       if (saved?.blocked) {
         if (resume && saved.draft && ready(ctx)) {
@@ -174,34 +237,89 @@ export default function goal(pi: ExtensionAPI) {
         return;
       }
       if (action === "clear") {
-        if (run) ctx.abort();
-        pi.appendEntry(key, null);
+        clear(ctx);
         ctx.ui.notify("Goal cleared", "info");
-        return;
-      }
-      if (!ctx.isIdle()) {
-        ctx.ui.notify("Steer with a message, or press Esc before setting a new goal.", "warning");
         return;
       }
       if (resume && !saved) {
         ctx.ui.notify("No goal to resume", "warning");
         return;
       }
+      if (!ctx.model) {
+        ctx.ui.notify("Select a model before starting a goal.", "warning");
+        return;
+      }
+      if (run && !resume && ctx.hasUI) {
+        // Pi's confirm() defaults to Yes. Keep the safe choice first instead.
+        const current = run;
+        current.prompt?.abort();
+        const prompt = new AbortController();
+        current.prompt = prompt;
+        const replace = "Stop and replace";
+        const choice = await ctx.ui.select("Replace the running goal?", ["Keep current goal", replace], {
+          signal: prompt.signal,
+        });
+        if (current.prompt === prompt) current.prompt = undefined;
+        if (prompt.signal.reason === "finished" && !run) {
+          const restore = ready(ctx) && !unsafe.test(action);
+          if (restore) ctx.ui.setEditorText("/goal " + action);
+          ctx.ui.notify(restore ? "Goal ended. Review and send the new goal to start it."
+            : "Goal ended before confirmation. New goal not started.", "info");
+          return;
+        }
+        if (choice !== replace || prompt.signal.aborted || run !== current) return;
+        clear(ctx);
+      } else if (run || (!turn && !ctx.isIdle())) {
+        ctx.ui.notify("Pi is busy. No goal was changed.", "warning");
+        return;
+      }
+
+      const current = run = { starting: action, checks: 0, usedTools: false, reported: false };
+      if (turn) {
+        ctx.ui.setStatus(key, "🎯 Starting");
+        run.unwatch = watchStop(ctx);
+        try {
+          await turn;
+          // Let navigation and compaction awaiting the same abort go first.
+          await yieldToHost();
+        } catch (error) {
+          if (run === current) reset(ctx);
+          throw error;
+        }
+        if (run !== current) return;
+        run.unwatch();
+        run.unwatch = undefined;
+        // Pi delivers pending RPC steering and follow-ups itself, just as
+        // when starting a goal after /goal clear has already returned to idle.
+        if (!ctx.isIdle() || !ctx.model) {
+          reset(ctx);
+          ctx.ui.notify("Session changed. New goal not started.", "warning");
+          return;
+        }
+      }
+      run.starting = undefined;
       if (!resume) pi.appendEntry(key, action);
-      run = { checks: 0, usedTools: false, reported: false };
       ctx.ui.setStatus(key, "🎯 Goal");
-      pi.sendMessage({
-        customType: key,
-        details: resume ? "resume" : "start",
-        content: resume ? "Resume the goal." : action,
-        display: true,
-      }, { triggerTurn: true });
-      await ctx.waitForIdle();
+      let idle: Promise<void> | undefined;
+      try {
+        pi.sendMessage({
+          customType: key,
+          details: resume ? "resume" : "start",
+          content: resume ? "Resume the goal." : action,
+          display: true,
+        }, { triggerTurn: true });
+        idle = turn = ctx.waitForIdle();
+        await idle;
+      } finally {
+        if (turn === idle) turn = undefined;
+        // A rejected startup can return to idle without agent_settled.
+        if (run === current && ctx.isIdle()) reset(ctx, "finished");
+      }
     },
   });
 
   pi.on("message_end", ({ message }) => {
-    if (!run) return;
+    if (!run || run.starting) return;
     if (message.role === "toolResult") {
       run.usedTools = true;
     } else if (message.role === "assistant") {
@@ -212,7 +330,7 @@ export default function goal(pi: ExtensionAPI) {
 
   // Keep the contract out of history and restore it even after full compaction.
   pi.on("context", ({ messages }, ctx) => {
-    if (!run) return;
+    if (!run || run.starting) return;
     const saved = savedGoal(ctx);
     if (!saved || saved.blocked) {
       ctx.abort();
@@ -229,7 +347,7 @@ export default function goal(pi: ExtensionAPI) {
   });
 
   pi.on("agent_before_settle", (event, ctx) => {
-    if (!run || run.reported || event.outcome !== "completed" || event.continue) return;
+    if (!run || run.starting || run.reported || event.outcome !== "completed" || event.continue) return;
     if (run.checks >= 8 || (run.checks > 0 && !run.usedTools)) {
       ctx.ui.notify("Goal unverified: continuation limit or no tool activity. Inspect with /goal.", "warning");
       return;
@@ -245,13 +363,22 @@ export default function goal(pi: ExtensionAPI) {
   });
 
   // During auto-compaction Pi routes Esc to abortCompaction rather than abort.
-  pi.on("session_before_compact", ({ signal }, ctx) => {
-    if (run) signal.addEventListener("abort", () => ctx.abort(), { once: true });
+  pi.on("session_before_compact", (event, ctx) => {
+    if (event.reason === "manual") interruptSwitch(event, ctx);
+    else if (run && !run.starting) event.signal.addEventListener("abort", () => ctx.abort(), { once: true });
   });
+  // A short session can reject /compact before session_before_compact.
+  pi.on("session_compact_failed", (event, ctx) => {
+    if (event.reason === "manual") interruptSwitch(event, ctx);
+  });
+  pi.on("session_before_switch", interruptSwitch);
+  pi.on("session_before_fork", interruptSwitch);
+  pi.on("session_before_tree", interruptSwitch);
+  pi.on("session_shutdown", interruptSwitch);
 
   pi.on("agent_settled", (_, ctx) => {
-    if (!run) return;
-    run = undefined;
-    ctx.ui.setStatus(key, undefined);
+    // Pi may dispatch a deferred command before resolving the idle promise.
+    turn = undefined;
+    if (run && !run.starting) reset(ctx, "finished");
   });
 }
