@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { setImmediate as yieldToHost } from "node:timers/promises";
-import type { ContextEditEntry, ContextEditableContent, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ContextEditEntry, ContextEditableContent, ExtensionAPI, ExtensionContext, ToolResultEvent } from "@earendil-works/pi-coding-agent";
 import { getKeybindings, isKeyRelease, Marked, matchesKey, type Token } from "@earendil-works/pi-tui";
 
 const key = "goal";
@@ -491,27 +491,36 @@ export default function goal(pi: ExtensionAPI) {
       return { block: true, terminate: true, reason: "Pending user input predates this goal." };
   });
 
-  // Unlike tool_result, execution events include validation failures,
-  // blocked calls and the final outcome after extension hooks, even nested.
-  pi.on("tool_execution_start", ({ toolCallId, toolName, args }) => {
-    if (!run?.checks || run.waiting) return;
+  function beginStep(current: NonNullable<typeof run>, checks = 0) {
+    current.checks = checks;
+    current.usedTools = false;
+    current.operations.clear();
+    current.errors.clear();
+  }
+
+  // Track only calls owned by this step. A nested result can arrive after
+  // its caller, a checkpoint, or even a change of goal. Execution events
+  // include rejected calls and the final outcome after all result hooks.
+  pi.on("tool_execution_start", ({ toolCallId, toolName, args, parentToolCallId }) => {
+    if (!run || run.starting || run.waiting || (parentToolCallId && !run.operations.has(parentToolCallId))) return;
     const operation = createHash("sha256").update(JSON.stringify([toolName, args])).digest("hex");
     run.operations.set(toolCallId, operation);
   });
-  pi.on("tool_execution_end", ({ toolCallId, isError }) => {
-    const operation = run?.operations.get(toolCallId);
-    if (!run || !operation) return;
-    run.operations.delete(toolCallId);
-    if (isError) run.errors.add(operation);
-    else run.errors.delete(operation);
-  });
-
-  pi.on("tool_result", (event, ctx) => {
-    if (!run || run.starting || run.waiting || event.isError) return;
+  pi.on("tool_execution_end", (event, ctx) => {
+    const operation = run?.operations.get(event.toolCallId);
+    if (!run || !operation || run.waiting) return;
+    run.operations.delete(event.toolCallId);
+    run.usedTools = true;
+    if (event.isError) {
+      run.errors.add(operation);
+      return;
+    }
+    run.errors.delete(operation);
+    const content: ToolResultEvent["content"] = event.result.content ?? [];
     // Identical calls can process new batches. Count changed observations,
     // not request IDs, command spelling or the host's timing metadata.
     const digest = createHash("sha256").update(event.toolName);
-    for (const block of event.content) digest.update(block.type === "text" ? block.text : block.data);
+    for (const block of content) digest.update(block.type === "text" ? block.text : block.data);
     const observation = digest.digest("hex");
     if (!run.seen.has(observation)) {
       run.seen.add(observation);
@@ -521,12 +530,12 @@ export default function goal(pi: ExtensionAPI) {
     if (event.toolName !== "bash" || process.env.PI_WAKE_ACTIVE_SESSION !== ctx.sessionManager.getSessionId()) return;
     // Codemode emits a bash event per nested call. Its own output is arbitrary
     // script data, and the model-facing bash text may omit earlier records.
-    const result = event.structuredContent;
+    const result: unknown = event.result.structuredContent;
     const before = run.pending.size;
     if (result && typeof result === "object" && "output" in result && typeof result.output === "string") {
       tickets(result.output, run.pending);
     } else {
-      for (const block of event.content) if (block.type === "text") tickets(block.text, run.pending);
+      for (const block of content) if (block.type === "text") tickets(block.text, run.pending);
     }
     if (run.pending.size > before) run.checks = 0;
   });
@@ -554,9 +563,7 @@ export default function goal(pi: ExtensionAPI) {
     run.unwatch?.();
     run.unwatch = undefined;
     run.waiting = undefined;
-    run.checks = 0;
-    run.usedTools = false;
-    run.errors.clear();
+    beginStep(run);
     ctx.ui.setStatus(key, "🎯 Goal");
   }
 
@@ -565,18 +572,14 @@ export default function goal(pi: ExtensionAPI) {
     if (message.role === "user" || (message.role === "custom" && message.customType === "lark")) {
       // Re-evaluate the wait under the new instructions. Never infer
       // consent from silence or blindly drop the job on a status question.
-      leaveWait(ctx);
-      run.checks = 0;
+      if (run.waiting) leaveWait(ctx);
+      else beginStep(run);
       run.corrections++;
-      run.usedTools = false;
-      run.errors.clear();
       run.reported = run.request = undefined;
       return;
     }
     if (run.waiting) return;
-    if (message.role === "toolResult") {
-      run.usedTools = true;
-    } else if (message.role === "assistant") {
+    if (message.role === "assistant") {
       const answer = answerText(message.content);
       run.reported = message.stopReason === "stop" ? reportKind(answer) : undefined;
       const id = !run.reported && message.stopReason === "stop" && run.pending.size && waitRequest(answer);
@@ -618,9 +621,7 @@ export default function goal(pi: ExtensionAPI) {
       ctx.ui.notify(run.stopStatus + ". Inspect with /goal.", "warning");
       return;
     }
-    run.checks++;
-    run.usedTools = false;
-    run.errors.clear();
+    beginStep(run, run.checks + 1);
     ctx.ui.setStatus(key, "🎯 Checking");
     return {
       entries: [...event.entries, {
