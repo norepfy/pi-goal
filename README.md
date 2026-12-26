@@ -47,7 +47,7 @@ Type `/goal ` to discover `resume` and `clear`, or complete a prefix such as `/g
 ## Before you run
 
 - **Reports aren't proof.** The same model checks its work. It can still miss a requirement or misjudge a blocker. `/goal` distinguishes reports, errors, interruptions and unverified stops. After reload, only historical signals are available; automatic execution and pending waits don't survive a session change.
-- **Cost:** Even a correct first answer normally incurs a check, possibly with tool calls. There is no fixed total of eight checks. New successful tool output can keep work going. The extension stops adding requests after a check without tool activity or eight consecutive checks without new observations. This is a loop guard, not a budget or proof of progress; changing logs can look like progress. Pi's own tool turns and retries are separate.
+- **Cost:** Even a correct first answer normally incurs a check, possibly with tool calls. There is no fixed total of eight checks. New successful tool output can keep work going. A check without tool activity normally ends the run. If the agent reports a blocker despite a recent successful text result, Pi may ask it to reconsider once more. This can cost a request even for a real blocker. It does not retry the operation automatically. Eight consecutive checks without new observations still stop further checks. This is a loop guard, not a budget or proof of progress; changing logs can look like progress. Pi's own tool turns and retries are separate.
 
 <details>
 <summary>Recovery, limits, and oversized drafts</summary>
