@@ -16,9 +16,10 @@ function tickets(text: string, pending: Set<string>) {
     let data;
     try { data = JSON.parse(line); } catch { continue; }
     for (const item of Array.isArray(data) ? data : [data]) {
-      const id = item?.status === "submitted" && item.wake === true ? item.wakeId
-        : item?.status === "started" && Number.isSafeInteger(item.pid) ? item.id : undefined;
-      if (typeof id === "string" && /^(?:[a-f0-9]{16}){1,2}$/.test(id)) pending.add(id);
+      if (item?.status === "submitted" && item.wake === true &&
+          typeof item.wakeId === "string" && /^[a-f0-9]{32}$/.test(item.wakeId)) pending.add(item.wakeId);
+      if (item?.status === "started" && item.ok === true && Number.isSafeInteger(item.pid) && item.pid > 0 &&
+          typeof item.id === "string" && /^[a-f0-9]{16}$/.test(item.id)) pending.add(item.id);
     }
   }
 }
@@ -387,6 +388,13 @@ export default function goal(pi: ExtensionAPI) {
   pi.on("tool_result", (event, ctx) => {
     if (!run || run.starting || run.waiting || event.isError || event.toolName !== "bash" ||
         process.env.PI_WAKE_ACTIVE_SESSION !== ctx.sessionManager.getSessionId()) return;
+    // Codemode emits a bash event per nested call. Its own output is arbitrary
+    // script data, and the model-facing bash text may omit earlier records.
+    const result = event.structuredContent;
+    if (result && typeof result === "object" && "output" in result && typeof result.output === "string") {
+      tickets(result.output, run.pending);
+      return;
+    }
     for (const block of event.content) if (block.type === "text") tickets(block.text, run.pending);
   });
 
