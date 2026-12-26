@@ -5,7 +5,29 @@ import { getKeybindings, isKeyRelease, Marked, matchesKey, type Token } from "@e
 const key = "goal";
 const instructions = `Continue worthwhile authorized work. Follow later user changes. Finish with Goal met: <evidence> or Goal stopped: <gap and reason>.`;
 
+const waitHint = " Pending dependency: end with Goal waiting: <wakeId>.";
 const markdown = new Marked();
+
+// Successful foreground job receipts supply correlation IDs, never authority.
+// Parse only whole JSON records (the CLI may also print a progress line).
+function tickets(text: string, pending: Set<string>) {
+  for (const line of text.split("\n")) {
+    if (!line.includes('"wakeId"') && !line.includes('"started"')) continue;
+    let data;
+    try { data = JSON.parse(line); } catch { continue; }
+    for (const item of Array.isArray(data) ? data : [data]) {
+      const id = item?.status === "submitted" && item.wake === true ? item.wakeId
+        : item?.status === "started" && Number.isSafeInteger(item.pid) ? item.id : undefined;
+      if (typeof id === "string" && /^(?:[a-f0-9]{16}){1,2}$/.test(id)) pending.add(id);
+    }
+  }
+}
+
+function waitRequest(answer: string) {
+  const last = markdown.lexer(answer.trimEnd()).at(-1);
+  if (last?.type === "paragraph")
+    return /(?:^|\n)Goal waiting: ([a-f0-9]+)$/i.exec(prose(last.tokens))?.[1];
+}
 
 // Only the assistant's own prose can report completion. Preserve boundaries
 // around examples and links, even when nested in emphasis.
@@ -186,6 +208,7 @@ export default function goal(pi: ExtensionAPI) {
   let run: {
     starting?: string; prompt?: AbortController; unwatch?: () => void;
     checks: number; usedTools: boolean; reported: boolean;
+    pending: Set<string>; request?: string; waiting?: string; waitForIdle: () => Promise<void>;
   } | undefined;
   // Capture Pi's idle promise at launch. A fresh waitForIdle() can resolve
   // mid-agent_settled, before earlier extensions finish handling the old turn.
@@ -200,7 +223,7 @@ export default function goal(pi: ExtensionAPI) {
   }
 
   function clear(ctx: ExtensionContext) {
-    const abort = run && !run.starting && !ctx.isIdle();
+    const abort = run && !run.starting && !run.waiting && !ctx.isIdle();
     reset(ctx);
     pi.appendEntry(key, null);
     if (abort) ctx.abort();
@@ -237,7 +260,7 @@ export default function goal(pi: ExtensionAPI) {
   }
 
   function interruptSwitch(_: unknown, ctx: ExtensionContext) {
-    if (run?.starting) reset(ctx);
+    if (run?.starting || run?.waiting) reset(ctx);
     else run?.prompt?.abort();
   }
 
@@ -261,7 +284,7 @@ export default function goal(pi: ExtensionAPI) {
       }
       if (!action) {
         ctx.ui.notify(saved
-          ? `${run ? "Running · Esc to stop" : "Inactive · /goal resume"} · /goal clear\n${saved.objective}`
+          ? `${run?.waiting ? "Waiting · Esc to stop or /goal resume" : run ? "Running · Esc to stop" : "Inactive · /goal resume"} · /goal clear\n${saved.objective}`
           : "Set a goal with /goal <objective>", "info");
         return;
       }
@@ -278,6 +301,11 @@ export default function goal(pi: ExtensionAPI) {
         ctx.ui.notify("Select a model before starting a goal.", "warning");
         return;
       }
+      if (run?.waiting && !ctx.isIdle()) {
+        ctx.ui.notify("Pi is busy. No goal was changed.", "warning");
+        return;
+      }
+      if (run?.waiting && resume) reset(ctx);
       if (run && !resume && ctx.hasUI) {
         // Pi's confirm() defaults to Yes. Keep the safe choice first instead.
         const current = run;
@@ -303,7 +331,8 @@ export default function goal(pi: ExtensionAPI) {
         return;
       }
 
-      const current = run = { starting: action, checks: 0, usedTools: false, reported: false };
+      const current = run = { starting: action, checks: 0, usedTools: false, reported: false,
+        pending: new Set<string>(), waitForIdle: () => ctx.waitForIdle() };
       if (turn) {
         ctx.ui.setStatus(key, "🎯 Starting");
         run.unwatch = watchStop(ctx);
@@ -342,24 +371,47 @@ export default function goal(pi: ExtensionAPI) {
       } finally {
         if (turn === idle) turn = undefined;
         // A rejected startup can return to idle without agent_settled.
-        if (run === current && ctx.isIdle()) reset(ctx, "finished");
+        if (run === current && !run.waiting && ctx.isIdle()) reset(ctx, "finished");
       }
     },
   });
 
+  pi.on("tool_result", (event, ctx) => {
+    if (!run || run.starting || run.waiting || event.isError || event.toolName !== "bash" ||
+        process.env.PI_WAKE_ACTIVE_SESSION !== ctx.sessionManager.getSessionId()) return;
+    for (const block of event.content) if (block.type === "text") tickets(block.text, run.pending);
+  });
+
+  // Bind to the actual trigger, not a quoted event, a timer, or a message
+  // replayed after restart. An unrelated activity doesn't inherit the goal.
+  pi.on("before_agent_start", (event, ctx) => {
+    if (!run?.waiting || event.messageType !== "custom" || event.message.customType !== "pi-wake") return;
+    const receipt = event.message.details as { session?: string; keys?: string[] } | undefined;
+    if (receipt?.session !== ctx.sessionManager.getSessionId() || !Array.isArray(receipt.keys) ||
+        !receipt.keys.includes("event:" + run.waiting + ".json")) return;
+    run.unwatch?.();
+    run.unwatch = undefined;
+    run.waiting = undefined;
+    run.usedTools = false;
+    ctx.ui.setStatus(key, "🎯 Goal");
+  });
+
   pi.on("message_end", ({ message }) => {
-    if (!run || run.starting) return;
+    if (!run || run.starting || run.waiting) return;
+    if (!turn && message.role === "custom" && message.customType === "pi-wake") turn = run.waitForIdle();
     if (message.role === "toolResult") {
       run.usedTools = true;
     } else if (message.role === "assistant") {
       const answer = message.content.filter(c => c.type === "text").map(c => c.text).join("\n");
       run.reported = message.stopReason === "stop" && !!reportKind(answer);
+      const id = !run.reported && message.stopReason === "stop" && run.pending.size && waitRequest(answer);
+      run.request = id && run.pending.has(id) ? id : undefined;
     }
   });
 
   // Keep the contract out of history and restore it even after full compaction.
   pi.on("context", ({ messages }, ctx) => {
-    if (!run || run.starting) return;
+    if (!run || run.starting || run.waiting) return;
     const saved = savedGoal(ctx);
     if (!saved || saved.blocked) {
       ctx.abort();
@@ -371,12 +423,12 @@ export default function goal(pi: ExtensionAPI) {
       messages.splice(afterSummary, 0, { role: "user", content: saved.replay, timestamp: 0 });
     }
     const anchor = messages.findLastIndex(m => m.role === "user" || m.role === "custom" || m.role === "compactionSummary");
-    messages.splice(anchor + 1, 0, { role: "user", content: instructions, timestamp: Date.now() });
+    messages.splice(anchor + 1, 0, { role: "user", content: run.pending.size ? instructions + waitHint : instructions, timestamp: Date.now() });
     return { messages };
   });
 
   pi.on("agent_before_settle", (event, ctx) => {
-    if (!run || run.starting || run.reported || event.outcome !== "completed" || event.continue) return;
+    if (!run || run.starting || run.waiting || run.request || run.reported || event.outcome !== "completed" || event.continue) return;
     if (run.checks >= 8 || (run.checks > 0 && !run.usedTools)) {
       ctx.ui.notify("Goal unverified: continuation limit or no tool activity. Inspect with /goal.", "warning");
       return;
@@ -393,21 +445,28 @@ export default function goal(pi: ExtensionAPI) {
 
   // During auto-compaction Pi routes Esc to abortCompaction rather than abort.
   pi.on("session_before_compact", (event, ctx) => {
-    if (event.reason === "manual") interruptSwitch(event, ctx);
-    else if (run && !run.starting) event.signal.addEventListener("abort", () => ctx.abort(), { once: true });
+    if (event.reason === "manual" && !run?.waiting) interruptSwitch(event, ctx);
+    else if (run && !run.starting && !run.waiting) event.signal.addEventListener("abort", () => ctx.abort(), { once: true });
   });
   // A short session can reject /compact before session_before_compact.
   pi.on("session_compact_failed", (event, ctx) => {
-    if (event.reason === "manual") interruptSwitch(event, ctx);
+    if (event.reason === "manual" && !run?.waiting) interruptSwitch(event, ctx);
   });
   pi.on("session_before_switch", interruptSwitch);
   pi.on("session_before_fork", interruptSwitch);
   pi.on("session_before_tree", interruptSwitch);
   pi.on("session_shutdown", interruptSwitch);
 
-  pi.on("agent_settled", (_, ctx) => {
+  pi.on("agent_settled", ({ aborted }, ctx) => {
     // Pi may dispatch a deferred command before resolving the idle promise.
     turn = undefined;
-    if (run && !run.starting) reset(ctx, "finished");
+    if (!run || run.starting || run.waiting) return;
+    if (!aborted && run.request) {
+      run.waiting = run.request;
+      run.request = undefined;
+      run.pending.clear();
+      run.unwatch = watchStop(ctx);
+      ctx.ui.setStatus(key, "🎯 Waiting");
+    } else reset(ctx, "finished");
   });
 }
