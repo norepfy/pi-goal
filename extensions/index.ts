@@ -246,6 +246,7 @@ export default function goal(pi: ExtensionAPI) {
   let run: {
     starting?: string; prompt?: AbortController; unwatch?: () => void;
     checks: number; usedTools?: boolean; reported?: string; stopStatus?: string;
+    blockerClosed?: boolean;
     operations: Map<string, string>; errors: Set<string>;
     seen: Set<string>; queued?: boolean; corrections: number;
     pending: Set<string>; request?: string; waiting?: string; waitForIdle: () => Promise<void>;
@@ -483,15 +484,15 @@ export default function goal(pi: ExtensionAPI) {
     },
   });
 
-  // RPC follow-ups from before a replacement are normally delivered only
-  // after the first tool batch. Give Pi a chance to drain them *before*
-  // letting a new goal act under possibly withdrawn permission.
+  // A follow-up may be delivered only after the next tool batch. A
+  // replacement or automatic check must not act before a queued correction.
   pi.on("tool_call", (_, ctx) => {
-    if (run?.queued && !run.starting && !run.waiting && ctx.hasPendingMessages())
-      return { block: true, terminate: true, reason: "Pending user input predates this goal." };
+    if (run && (run.queued || run.checks) && !run.starting && !run.waiting && ctx.hasPendingMessages())
+      return { block: true, terminate: true, reason: "Pending input must be processed first." };
   });
 
   function beginStep(current: NonNullable<typeof run>, checks = 0) {
+    if (!checks) current.blockerClosed = false;
     current.checks = checks;
     current.usedTools = false;
     current.operations.clear();
@@ -613,10 +614,19 @@ export default function goal(pi: ExtensionAPI) {
     // A report is a proposal, not an acceptance decision. The first
     // settlement always gets a chance to inspect and repair the result.
     if (run.request || event.outcome !== "completed" || event.continue) return;
-    // Respect a stop in direct response to an updated user instruction.
-    if (run.reported === "stopped" && (run.checks || (run.corrections && !run.usedTools))) return;
+    // One last look at a disputed result, not a retry of the operation.
+    // A new observation resets the stall counter, never this allowance.
+    if (run.errors.size) run.blockerClosed = true;
+    const reconsider = run.reported === "stopped" && run.checks > 0;
+    if (reconsider) {
+      if (run.blockerClosed || run.corrections || run.pending.size || ctx.hasPendingMessages()) return;
+      const last = event.context.contextMessages.findLast(m => m.role !== "assistant" &&
+        !(m.role === "custom" && m.customType === key + ".checkpoint"));
+      if (last?.role !== "toolResult" || last.isError || !last.content.some(b => b.type === "text" && b.text.trim())) return;
+      run.blockerClosed = true;
+    } else if (run.reported === "stopped" && run.corrections && !run.usedTools) return;
     if (run.reported === "met" && run.checks && !run.errors.size) return;
-    if (run.checks >= 8 || (run.checks > 0 && !run.usedTools)) {
+    if (run.checks >= 8 || (run.checks > 0 && !run.usedTools && !reconsider)) {
       run.stopStatus = unverified + (run.checks >= 8 ? ": continuation limit" : ": no tool activity");
       ctx.ui.notify(run.stopStatus + ". Inspect with /goal.", "warning");
       return;
