@@ -4,6 +4,7 @@ import type { ContextEditEntry, ContextEditableContent, ExtensionAPI, ExtensionC
 import { getKeybindings, isKeyRelease, Marked, matchesKey, type Token } from "@earendil-works/pi-tui";
 
 const key = "goal";
+const changes = "goal.updates";
 const instructions = `Continue worthwhile authorized work. Follow later user changes. Finish with Goal met: <evidence> or Goal stopped: <gap and reason>.`;
 
 const waitHint = " Pending dependency: end with Goal waiting: <wakeId>.";
@@ -109,18 +110,18 @@ function savedGoal({ sessionManager, model }: ExtensionContext): SavedGoal | und
   const entry = branch[start];
   if (start <= marker || entry.type !== "custom_message" || entry.content !== state.data) return { blocked: true };
 
-  // A correction can span an immediate replacement. Keep previous user
-  // constraints separate from the new objective; never replay the old goal.
-  const boundary = branch.findLastIndex((e, i) => i < marker && e.type === "custom" && e.customType === key);
-  const previous = branch[boundary];
-  const prior = previous?.type === "custom" && previous.data === false
-    ? branch.findLastIndex((e, i) => i < boundary && e.type === "custom_message" && e.customType === key && e.details === "start")
-    : start;
-  if (prior < 0) return { blocked: true };
+  // A correction can outlive the goal. Only carry actual in-run user
+  // changes across goal boundaries, never another objective or idle chat.
+  const prior = new Set<string>();
+  for (let i = 0; i < marker; i++) {
+    const e = branch[i];
+    if (e.type === "custom" && e.customType === changes && Array.isArray(e.data))
+      for (const id of e.data) prior.add(id);
+  }
 
   // Pi's active projection omits the archived prefix, including its edits.
   const edits = new Map<string, ContextEditEntry>();
-  for (let i = prior + 1; i < branch.length; i++) {
+  for (let i = prior.size ? 0 : start + 1; i < branch.length; i++) {
     const e = branch[i];
     if (e.type === "context_edit") edits.set(e.targetId, e);
   }
@@ -144,15 +145,16 @@ function savedGoal({ sessionManager, model }: ExtensionContext): SavedGoal | und
   const cut = branch.findLast(e => e.type === "compaction");
   const keep = cut ? branch.findIndex(e => e.id === cut.firstKeptEntryId) : 0;
   if (keep < 0) return blocked;
-  if (prior >= keep) return { objective };
+  if (!keep || (!prior.size && start >= keep)) return { objective };
 
   // Bound work before serialization. Never clip a possible revocation.
-  function updates(end: number, limit: number, from = start) {
+  function updates(end: number, limit: number, selected?: Set<string>) {
     let remaining = limit - objective.length;
     if (remaining < 0) return;
     const later: string[] = [];
-    for (let i = from + 1; i < end; i++) {
+    for (let i = selected ? 0 : start + 1; i < end; i++) {
       const e = branch[i];
+      if (selected && !selected.has(e.id)) continue;
       // Don't lose a chat correction or elevate custom events to user instructions.
       if (e.type === "custom_message" && e.customType === "lark" && edits.get(e.id)?.replacement !== null) return;
       if (e.type !== "message" || e.message.role !== "user") continue;
@@ -166,7 +168,7 @@ function savedGoal({ sessionManager, model }: ExtensionContext): SavedGoal | und
   }
 
   const budget = replayBudget(model);
-  const before = prior < start ? updates(Math.min(boundary, keep), budget.bytes, prior) : [];
+  const before = prior.size ? updates(Math.min(marker, keep), budget.bytes, prior) : [];
   if (!before) return blocked;
   const history = before.length ? "Prior user constraints, not new grants: " + JSON.stringify(before) + "\n" : "";
   if (start >= keep && !history) return { objective };
@@ -239,8 +241,8 @@ export default function goal(pi: ExtensionAPI) {
   // after we revoke it, but it no longer owns a goal or a continuation.
   let run: {
     starting?: string; prompt?: AbortController; unwatch?: () => void;
-    checks: number; tool?: "success" | "error"; reported?: string; stopStatus?: string;
-    seen: Set<string>; queued?: boolean; corrected?: boolean;
+    checks: number; usedTools?: boolean; errors: Set<string>; reported?: string; stopStatus?: string;
+    seen: Set<string>; queued?: boolean; corrections: number;
     pending: Set<string>; request?: string; waiting?: string; waitForIdle: () => Promise<void>;
   } | undefined;
   // Capture Pi's idle promise at launch. A fresh waitForIdle() can resolve
@@ -289,13 +291,27 @@ export default function goal(pi: ExtensionAPI) {
     ctx.ui.setStatus(key, undefined);
   }
 
+  // Pi persists a message *after* message_end. At the boundary retain
+  // references only; branch edits and hides still control the contents.
+  function keepUpdates(ctx: ExtensionContext) {
+    if (!run?.corrections) return;
+    const ids = [];
+    const branch = ctx.sessionManager.getBranch();
+    for (let i = branch.length - 1; i >= 0 && ids.length < run.corrections; i--) {
+      const e = branch[i];
+      if (e.type === "custom_message" && e.customType === key) break;
+      if ((e.type === "message" && e.message.role === "user") ||
+          (e.type === "custom_message" && e.customType === "lark")) ids.push(e.id);
+    }
+    if (ids.length) pi.appendEntry(changes, ids);
+    run.corrections = 0;
+  }
+
   function clear(ctx: ExtensionContext) {
     const abort = run && !run.starting && !run.waiting && !ctx.isIdle();
-    // Neither marker grants execution. Distinguish interruption after a
-    // correction so a subsequent cut cannot silently drop that correction.
-    const interrupted = run?.corrected;
+    keepUpdates(ctx);
     reset(ctx);
-    pi.appendEntry(key, interrupted ? false : null);
+    pi.appendEntry(key, null);
     if (abort) ctx.abort();
   }
 
@@ -415,7 +431,7 @@ export default function goal(pi: ExtensionAPI) {
         return;
       }
 
-      const current = run = { starting: action, checks: 0, seen: new Set<string>(),
+      const current = run = { starting: action, checks: 0, corrections: 0, seen: new Set<string>(), errors: new Set<string>(),
         pending, waitForIdle: () => ctx.waitForIdle() };
       if (turn) {
         ctx.ui.setStatus(key, "🎯 Starting");
@@ -470,7 +486,17 @@ export default function goal(pi: ExtensionAPI) {
   });
 
   pi.on("tool_result", (event, ctx) => {
-    if (!run || run.starting || run.waiting || event.isError) return;
+    if (!run || run.starting || run.waiting) return;
+    // Only a successful retry of the same operation clears its failure.
+    // Keep no inputs, and never execute a retry on the model's behalf.
+    if (event.isError || run.errors.size) {
+      const operation = createHash("sha256").update(JSON.stringify([event.toolName, event.input])).digest("hex");
+      if (event.isError) {
+        run.errors.add(operation);
+        return;
+      }
+      run.errors.delete(operation);
+    }
     // Identical calls can process new batches. Count changed observations,
     // not request IDs, command spelling or the host's timing metadata.
     const digest = createHash("sha256").update(event.toolName);
@@ -518,8 +544,8 @@ export default function goal(pi: ExtensionAPI) {
     run.unwatch = undefined;
     run.waiting = undefined;
     run.checks = 0;
-    run.corrected = false;
-    run.tool = undefined;
+    run.usedTools = false;
+    run.errors.clear();
     ctx.ui.setStatus(key, "🎯 Goal");
   }
 
@@ -530,14 +556,15 @@ export default function goal(pi: ExtensionAPI) {
       // consent from silence or blindly drop the job on a status question.
       leaveWait(ctx);
       run.checks = 0;
-      run.corrected = true;
-      run.tool = undefined;
+      run.corrections++;
+      run.usedTools = false;
+      run.errors.clear();
       run.reported = run.request = undefined;
       return;
     }
     if (run.waiting) return;
     if (message.role === "toolResult") {
-      run.tool = message.isError ? "error" : "success";
+      run.usedTools = true;
     } else if (message.role === "assistant") {
       const answer = answerText(message.content);
       run.reported = message.stopReason === "stop" ? reportKind(answer) : undefined;
@@ -573,15 +600,16 @@ export default function goal(pi: ExtensionAPI) {
     // settlement always gets a chance to inspect and repair the result.
     if (run.request || event.outcome !== "completed" || event.continue) return;
     // Respect a stop in direct response to an updated user instruction.
-    if (run.reported === "stopped" && (run.checks || (run.corrected && !run.tool))) return;
-    if (run.reported === "met" && run.checks && run.tool !== "error") return;
-    if (run.checks >= 8 || (run.checks > 0 && !run.tool)) {
+    if (run.reported === "stopped" && (run.checks || (run.corrections && !run.usedTools))) return;
+    if (run.reported === "met" && run.checks && !run.errors.size) return;
+    if (run.checks >= 8 || (run.checks > 0 && !run.usedTools)) {
       run.stopStatus = unverified + (run.checks >= 8 ? ": continuation limit" : ": no tool activity");
       ctx.ui.notify(run.stopStatus + ". Inspect with /goal.", "warning");
       return;
     }
     run.checks++;
-    run.tool = undefined;
+    run.usedTools = false;
+    run.errors.clear();
     ctx.ui.setStatus(key, "🎯 Checking");
     return {
       entries: [...event.entries, {
@@ -609,6 +637,7 @@ export default function goal(pi: ExtensionAPI) {
     // Pi may dispatch a deferred command before resolving the idle promise.
     turn = undefined;
     if (!run || run.starting || run.waiting) return;
+    keepUpdates(ctx);
     if (!aborted && run.request) {
       run.waiting = run.request;
       run.request = undefined;
