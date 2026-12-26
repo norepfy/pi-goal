@@ -42,7 +42,7 @@ While **🎯 Goal** appears in the footer, you can send corrections. Only `/goal
 
 ## Before you run
 
-- **Verify the evidence:** This is not an independent verifier; check what the agent reports.
+- **Inactive doesn't mean done:** Automatic continuation has stopped. The agent may have reported a blocker, such as waiting for an external result. A background notification can start another turn without resuming the goal. Verify the actual result and use `/goal resume` if work remains.
 - **Extra paid requests:** An unfinished answer can trigger up to eight continuations, stopping after one without tool activity. These are extra paid requests, not a limit on Pi's ordinary tool turns.
 
 <details>

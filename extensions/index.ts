@@ -1,9 +1,38 @@
 import { setImmediate as yieldToHost } from "node:timers/promises";
 import type { ContextEditEntry, ContextEditableContent, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { getKeybindings, isKeyRelease, matchesKey } from "@earendil-works/pi-tui";
+import { getKeybindings, isKeyRelease, Marked, matchesKey, type Token } from "@earendil-works/pi-tui";
 
 const key = "goal";
 const instructions = `Continue worthwhile authorized work. Follow later user changes. Finish with Goal met: <evidence> or Goal stopped: <gap and reason>.`;
+
+const markdown = new Marked();
+
+// Only the assistant's own prose can report completion. Preserve boundaries
+// around examples and links, even when nested in emphasis.
+function prose(tokens: Token[] = []): string {
+  return tokens.map(t => {
+    if (t.type === "text") return t.raw;
+    if (t.type === "strong" || t.type === "em") return prose(t.tokens);
+    return t.type === "br" ? "\n" : "\uFFFC";
+  }).join("");
+}
+
+export function reportKind(answer: string) {
+  if (!/Goal (?:met|stopped):/i.test(answer)) return;
+  const top = markdown.lexer(answer).filter(block => block.type !== "space");
+  // In a list-only response, the closing item can be the report. A list
+  // introduced by prose may instead be showing examples or previous runs.
+  const blocks: Token[] = top.length === 1 && top[0].type === "list"
+    ? top[0].items.at(-1)?.tokens ?? [] : top;
+  for (const [i, block] of blocks.entries()) {
+    if (block.type !== "paragraph" && block.type !== "heading" && block.type !== "text") continue;
+    const text = prose(block.tokens);
+    const marker = /(?:^|[.!?]\s+|[。！？])[ \t]*Goal (met|stopped):/im.exec(text);
+    if (!marker) continue;
+    if (text.slice(marker.index + marker[0].length).trim() || blocks.slice(i + 1).some(next => next.type !== "space"))
+      return marker[1].toLowerCase();
+  }
+}
 
 const unavailable = "Cannot reliably restore this goal and its later updates. Start a new goal with /goal <objective>.";
 
@@ -324,7 +353,7 @@ export default function goal(pi: ExtensionAPI) {
       run.usedTools = true;
     } else if (message.role === "assistant") {
       const answer = message.content.filter(c => c.type === "text").map(c => c.text).join("\n");
-      run.reported = /\bGoal (met|stopped):\s*\S/i.test(answer);
+      run.reported = message.stopReason === "stop" && !!reportKind(answer);
     }
   });
 
