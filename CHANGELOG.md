@@ -1,5 +1,15 @@
 # pi-goal
 
+## [0.6.0]
+
+- Goals now use Pi's normal tool loop. No required closing phrase or extra request after a final answer. `PI_GOAL_MAX_CHECKS` no longer applies.
+- The goal stays saved when the run ends. `/goal resume` shows the original objective. Background notifications and peer replies are ordinary inputs, not automatic restarts.
+- Resume uses Pi's current context instead of replaying archived messages. A past screenshot, large log or chat request no longer blocks a restart.
+
+- 改用 Pi 原生工具循环，不再要求固定结束语，也不会在最终回复后追加请求。`PI_GOAL_MAX_CHECKS` 不再生效。
+- 本轮结束后仍保留目标。`/goal resume` 显示原目标。后台通知和同伴回信按普通输入处理，不自动重启目标。
+- 恢复目标沿用 Pi 当前上下文，不再重放归档消息。曾经发过截图、长日志或聊天请求不再阻止启动。
+
 ## [0.5.0]
 
 - Goals no longer stop after 16 automatic checks. Set `PI_GOAL_MAX_CHECKS` for a limit or press Esc to stop. Without a limit, charges can continue indefinitely.
