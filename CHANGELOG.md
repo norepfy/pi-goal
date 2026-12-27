@@ -1,5 +1,15 @@
 # pi-goal
 
+## [0.5.0]
+
+- Goals no longer stop after 16 automatic checks. Set `PI_GOAL_MAX_CHECKS` for a limit or press Esc to stop. Without a limit, charges can continue indefinitely.
+- Queue a goal while Pi is busy. Confirm before replacing an active or queued goal.
+- Goals can wait for local peer reviews and background jobs. Update the providers you use alongside pi-goal. Re-enter goals saved in the previous format.
+
+- 默认不再限制为 16 次自动续跑。可用 `PI_GOAL_MAX_CHECKS` 设限，或按 Esc 停止。未设限时可能持续产生费用。
+- Pi 忙时也可提交新目标。替换正在执行或排队的目标前需要确认。
+- 可以等待本地会话的评审和后台任务。请一同更新所用的结果提供方；旧格式保存的目标需重新设定。
+
 ## [0.4.0]
 
 - Automatic checks now have a visible limit instead of guessing progress from tool output. Each start or explicit resume allows 16 by default (`PI_GOAL_MAX_CHECKS`). This limits extra continuations, not total model costs.

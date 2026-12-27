@@ -1,36 +1,45 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { setImmediate as yieldToHost } from "node:timers/promises";
-import type { ContextEditEntry, ContextEditableContent, ExtensionAPI, ExtensionContext, ToolResultEvent } from "@earendil-works/pi-coding-agent";
+import type {
+  ContextEditEntry, ContextEditableContent, ExtensionAPI, ExtensionContext, MessageStartEvent, ToolExecutionEndEvent,
+} from "@earendil-works/pi-coding-agent";
 import { getKeybindings, isKeyRelease, Marked, matchesKey, type Token } from "@earendil-works/pi-tui";
 
 const key = "goal";
 const changes = "goal.updates";
-const instructions = `Continue worthwhile authorized work. Follow later user changes. Finish with Goal met: <evidence> or Goal stopped: <gap and reason>.`;
+const control = { history: { kind: "control" } };
 
-const waitHint = " Pending dependency: end with Goal waiting: <wakeId>.";
+function hint(value: unknown) {
+  return (value as { history?: { kind?: string; id?: string } } | undefined)?.history;
+}
+
+function externalRequest(details: unknown) {
+  return hint(details)?.kind === "request";
+}
+const instructions = `Continue worthwhile authorized work. Follow later user changes. Finish with Goal met: <evidence> or Goal stopped: <gap and reason>.`;
 const verify = " Check each current requirement against actual results, not the prior report. Inspect missing evidence, finish any authorized work and verify fixes. Do not repeat external actions or poll. Stop only if done or genuinely blocked.";
 const markdown = new Marked();
 
-// Successful foreground job receipts supply correlation IDs, never authority.
-// Parse only whole JSON records (the CLI may also print a progress line).
-function tickets(text: string, pending: Set<string>) {
-  for (const line of text.split("\n")) {
-    if (!line.includes('"wakeId"') && !line.includes('"started"')) continue;
-    let data;
-    try { data = JSON.parse(line); } catch { continue; }
-    for (const item of Array.isArray(data) ? data : [data]) {
-      if (item?.status === "submitted" && item.wake === true &&
-          typeof item.wakeId === "string" && /^[a-f0-9]{32}$/.test(item.wakeId)) pending.add(item.wakeId);
-      if (item?.status === "started" && item.ok === true && Number.isSafeInteger(item.pid) && item.pid > 0 &&
-          typeof item.id === "string" && /^[a-f0-9]{16}$/.test(item.id)) pending.add(item.id);
-    }
-  }
+// Query providers at the two Pi boundaries we already own. Responses are
+// synchronous and scoped to this event; never expose the run to a listener.
+function backgroundJobs(pi: ExtensionAPI, ctx: ExtensionContext, event: ToolExecutionEndEvent | MessageStartEvent) {
+  const jobs = new Map<string, string>();
+  pi.events.emit("pi:background-jobs", {
+    sessionId: ctx.sessionManager.getSessionId(), event,
+    add(source: string, id: string) {
+      if (typeof source === "string" && source && typeof id === "string" && /^[\w-]{1,96}$/.test(id))
+        jobs.set(source + ":" + id, id);
+    },
+  });
+  return jobs;
 }
 
 function waitRequest(answer: string) {
   const last = markdown.lexer(answer.trimEnd()).at(-1);
-  if (last?.type === "paragraph")
-    return /(?:^|\n|[.!?]\s+|[。！？])[ \t]*Goal waiting: ([a-f0-9]+)[.。]?$/i.exec(prose(last.tokens))?.[1];
+  if (last?.type !== "paragraph") return;
+  // An ID such as _build_ is literal data even if Markdown renders it as emphasis.
+  const wait = /(?:^|\n|[.!?]\s+|[。！？])[ \t]*Goal waiting: ([\w-]+)[.。]?$/i;
+  return wait.exec(last.text)?.[1] ?? wait.exec(prose(last.tokens))?.[1];
 }
 
 // Only the assistant's own prose can report completion. Preserve boundaries
@@ -105,15 +114,19 @@ function savedGoal({ sessionManager, model }: ExtensionContext): SavedGoal | und
   const branch = sessionManager.getBranch();
   const marker = branch.findLastIndex(e => e.type === "custom" && e.customType === key);
   const state = branch[marker];
-  if (state?.type !== "custom" || typeof state.data !== "string") return;
-  const start = branch.findLastIndex(e => e.type === "custom_message" && e.customType === key && e.details === "start");
+  if (state?.type !== "custom") return;
+  const objectiveHint = hint(state.data);
+  if (objectiveHint?.kind !== "objective" || typeof objectiveHint.id !== "string" || !objectiveHint.id) return;
+  const start = branch.findLastIndex(e => e.type === "custom_message" && e.customType === key &&
+    hint(e.details)?.kind === "objective");
   const entry = branch[start];
-  if (start <= marker || entry.type !== "custom_message" || entry.content !== state.data) return { blocked: true };
+  if (start <= marker || entry.type !== "custom_message" || hint(entry.details)?.id !== objectiveHint.id)
+    return { blocked: true };
 
   // Carry only in-run corrections that were in the new goal's starting
   // context. A fresh goal must not dredge up already archived inputs.
   const initialCut = branch.findLast((e, i) => i < marker && e.type === "compaction");
-  const floor = initialCut?.type === "compaction"
+  let floor = initialCut?.type === "compaction"
     ? branch.findIndex(e => e.id === initialCut.firstKeptEntryId) : 0;
   if (floor < 0) return { blocked: true };
   const prior = new Set<string>();
@@ -121,6 +134,15 @@ function savedGoal({ sessionManager, model }: ExtensionContext): SavedGoal | und
     const e = branch[i];
     if (e.type === "custom" && e.customType === changes && Array.isArray(e.data))
       for (const id of e.data) prior.add(id);
+  }
+
+  // Input consumed while this launch waited can already be outside the
+  // visible suffix. Extend replay only for the explicitly recorded IDs.
+  const queued = (state.data as { queued?: string }).queued;
+  if (queued) {
+    const first = branch.findIndex(e => e.id === queued);
+    if (first < 0 || first >= marker || !prior.has(queued)) return { blocked: true };
+    floor = Math.min(floor, first);
   }
 
   // Pi's active projection omits the archived prefix, including its edits.
@@ -160,7 +182,7 @@ function savedGoal({ sessionManager, model }: ExtensionContext): SavedGoal | und
       const e = branch[i];
       if (selected && !selected.has(e.id)) continue;
       // Don't lose a chat correction or elevate custom events to user instructions.
-      if (e.type === "custom_message" && e.customType === "lark" && edits.get(e.id)?.replacement !== null) return;
+      if (e.type === "custom_message" && externalRequest(e.details) && edits.get(e.id)?.replacement !== null) return;
       if (e.type !== "message" || e.message.role !== "user") continue;
       const value = text(e.id, e.message.content);
       if (value === null) continue;
@@ -245,14 +267,18 @@ export default function goal(pi: ExtensionAPI) {
   // after we revoke it, but it no longer owns a goal or a continuation.
   let run: {
     starting?: string; prompt?: AbortController; unwatch?: () => void;
-    remaining: number; checking?: boolean; reported?: string; stopStatus?: string;
+    remaining?: number; checking?: boolean; reported?: string; stopStatus?: string;
     blockerClosed?: boolean; corrections: number; usedTools?: boolean;
     operations: Map<string, string>; errors: Set<string>;
-    pending: Set<string>; request?: string; waiting?: string; waitForIdle: () => Promise<void>;
+    pending: Map<string, string>; request?: string; waiting?: string;
+    unconfirmed: Map<string, string>; unsubscribe?: () => void;
+    waitForIdle: () => Promise<void>;
   } | undefined;
   // Capture Pi's idle promise at launch. A fresh waitForIdle() can resolve
   // mid-agent_settled, before earlier extensions finish handling the old turn.
   let turn: Promise<void> | undefined;
+  let stopping = false;
+  let settlements = 0;
 
   // Display only. A stop belongs to its leaf and descendants, never a
   // sibling of that leaf or a later attempt at the same objective.
@@ -291,6 +317,7 @@ export default function goal(pi: ExtensionAPI) {
   function reset(ctx: ExtensionContext, reason?: string) {
     const old = run;
     run = undefined;
+    old?.unsubscribe?.();
     old?.unwatch?.();
     old?.prompt?.abort(reason);
     ctx.ui.setStatus(key, undefined);
@@ -306,18 +333,41 @@ export default function goal(pi: ExtensionAPI) {
       const e = branch[i];
       if (e.type === "custom_message" && e.customType === key) break;
       if ((e.type === "message" && e.message.role === "user") ||
-          (e.type === "custom_message" && e.customType === "lark")) ids.push(e.id);
+          (e.type === "custom_message" && externalRequest(e.details))) ids.push(e.id);
     }
     if (ids.length) pi.appendEntry(changes, ids);
     run.corrections = 0;
+    return ids.at(-1);
   }
 
   function clear(ctx: ExtensionContext) {
     const abort = run && !run.starting && !run.waiting && !ctx.isIdle();
     keepUpdates(ctx);
     reset(ctx);
-    pi.appendEntry(key, null);
-    if (abort) ctx.abort();
+    pi.appendEntry(key, { history: { kind: "objective" } });
+    if (abort) {
+      stopping = true; // This abort hands off to a replacement, not a user Esc.
+      ctx.abort();
+    }
+  }
+
+  function showWait(ctx: ExtensionContext, id?: string) {
+    ctx.ui.setStatus(key, id ? "🎯 Delivery unconfirmed · /goal resume" : "🎯 Waiting");
+    if (id) ctx.ui.notify(`Result delivery unconfirmed: ${id}. Check the original job; use /goal resume to continue.`, "warning");
+  }
+
+  // A provider may settle before or after us. Track uncertainty throughout
+  // the goal, even when a user question temporarily reopens a wait.
+  function watchDelivery(ctx: ExtensionContext) {
+    const session = ctx.sessionManager.getSessionId();
+    return pi.events.on("pi:background-job-unconfirmed", data => {
+      const event = data as { sessionId?: string; source?: string; id?: string } | undefined;
+      if (!run || event?.sessionId !== session || typeof event.source !== "string" || typeof event.id !== "string") return;
+      const job = event.source + ":" + event.id;
+      if (run.pending.get(job) !== event.id || run.unconfirmed.has(job)) return;
+      run.unconfirmed.set(job, event.id);
+      if (run.waiting) showWait(ctx, event.id);
+    });
   }
 
   // Pi drains input, then waits for the turn, then runs shutdown hooks in
@@ -372,7 +422,7 @@ export default function goal(pi: ExtensionAPI) {
       const action = args.trim();
       const resume = action === "resume";
       if (run?.starting && !action) {
-        ctx.ui.notify(`Starting · Esc to stop\n${run.starting}`, "info");
+        ctx.ui.notify(`Queued · Esc to cancel\n${run.starting}`, "info");
         return;
       }
       const saved = !action || resume ? savedGoal(ctx) : undefined;
@@ -385,9 +435,11 @@ export default function goal(pi: ExtensionAPI) {
         return;
       }
       if (!action) {
-        const status = run?.waiting ? `Waiting for ${run.waiting} · Esc to stop or /goal resume`
+        const missing = run?.waiting && run.unconfirmed.values().next().value;
+        const status = missing ? `Delivery unconfirmed: ${missing} · Esc to stop or /goal resume`
+          : run?.waiting ? `Waiting for ${run.waiting} · Esc to stop or /goal resume`
           : run ? "Running · Esc to stop" : saved ? `${inactive(ctx)} · /goal resume` : undefined;
-        const budget = run ? " · Auto-checks left: " + run.remaining : "";
+        const budget = run?.remaining === undefined ? "" : " · Auto-checks left: " + run.remaining;
         ctx.ui.notify(saved
           ? `${status}${budget} · /goal clear\n${saved.objective}`
           : "Set a goal with /goal <objective>", "info");
@@ -406,18 +458,22 @@ export default function goal(pi: ExtensionAPI) {
         ctx.ui.notify("Select a model before starting a goal.", "warning");
         return;
       }
-      const limit = process.env.PI_GOAL_MAX_CHECKS ?? "16";
-      const remaining = Number(limit);
-      if (!/^[1-9]\d*$/.test(limit) || !Number.isSafeInteger(remaining)) {
+      const limit = process.env.PI_GOAL_MAX_CHECKS;
+      const remaining = limit === undefined ? undefined : Number(limit);
+      if (limit !== undefined && (!/^[1-9]\d*$/.test(limit) || !Number.isSafeInteger(remaining))) {
         ctx.ui.notify("PI_GOAL_MAX_CHECKS must be a positive integer. No goal was changed.", "warning");
         return;
       }
-      if (run?.waiting && !ctx.isIdle()) {
-        ctx.ui.notify("Pi is busy. No goal was changed.", "warning");
+      if (resume && run && (!run.waiting || !ctx.isIdle())) {
+        ctx.ui.notify("A goal is already active. Use /goal to check it.", "info");
         return;
       }
-      const pending = run?.waiting && resume ? run.pending : new Set<string>();
-      if (run?.waiting && resume) reset(ctx);
+      const pending = run?.waiting && resume ? run.pending : new Map<string, string>();
+      if (run?.waiting && resume) {
+        // Until an explicit resume, an unconfirmed original can still arrive.
+        for (const job of run.unconfirmed.keys()) pending.delete(job);
+        reset(ctx);
+      }
       if (run && !resume && ctx.hasUI) {
         // Pi's confirm() defaults to Yes. Keep the safe choice first instead.
         const current = run;
@@ -438,26 +494,35 @@ export default function goal(pi: ExtensionAPI) {
         }
         if (choice !== replace || prompt.signal.aborted || run !== current) return;
         clear(ctx);
-      } else if (run || (!turn && !ctx.isIdle())) {
-        ctx.ui.notify("Pi is busy. No goal was changed.", "warning");
+      } else if (run) {
+        ctx.ui.notify("Replacing an active goal requires confirmation. Use /goal clear first.", "warning");
         return;
       }
 
+      // Pi executes slash commands immediately, even while streaming. Queue
+      // the *launch*, not a custom input that could join the current answer.
+      let barrier = turn ?? (ctx.isIdle() ? undefined : ctx.waitForIdle());
       const current = run = { starting: action, remaining, corrections: 0,
         operations: new Map<string, string>(), errors: new Set<string>(),
-        pending, waitForIdle: () => ctx.waitForIdle() };
-      if (turn) {
-        ctx.ui.setStatus(key, "🎯 Starting");
+        pending, unconfirmed: new Map<string, string>(), waitForIdle: () => ctx.waitForIdle() };
+      if (barrier) {
+        ctx.ui.setStatus(key, "🎯 Queued");
         run.unwatch = watchStop(ctx);
         try {
-          await turn;
-          // Let navigation and compaction awaiting the same abort go first.
-          await yieldToHost();
+          for (;;) {
+            const before = settlements;
+            await barrier;
+            // Navigation and another prompt can be waiting on the same turn.
+            await yieldToHost();
+            if (run !== current) return;
+            if (ctx.isIdle() || settlements === before) break;
+            // One wait per real settlement, even if an SDK host didn't bind waitForIdle.
+            barrier = ctx.waitForIdle();
+          }
         } catch (error) {
           if (run === current) reset(ctx);
           throw error;
         }
-        if (run !== current) return;
         run.unwatch();
         run.unwatch = undefined;
         // Pi delivers pending RPC steering and follow-ups itself, just as
@@ -469,13 +534,18 @@ export default function goal(pi: ExtensionAPI) {
         }
       }
       run.starting = undefined;
-      if (!resume) pi.appendEntry(key, action);
+      run.unsubscribe = watchDelivery(ctx);
+      // The opaque ID binds this editable input to its branch without
+      // persisting an uneditable second copy of the objective.
+      const details = resume ? control : { history: { kind: "objective", id: randomUUID() } };
+      const queued = keepUpdates(ctx);
+      if (!resume) pi.appendEntry(key, { ...details, queued });
       ctx.ui.setStatus(key, "🎯 Goal");
       let idle: Promise<void> | undefined;
       try {
         pi.sendMessage({
           customType: key,
-          details: resume ? "resume" : "start",
+          details,
           content: resume ? "Resume the goal." : action,
           display: true,
         }, { triggerTurn: true });
@@ -522,35 +592,29 @@ export default function goal(pi: ExtensionAPI) {
       return;
     }
     run.errors.delete(operation);
-    if (event.toolName !== "bash" || process.env.PI_WAKE_ACTIVE_SESSION !== ctx.sessionManager.getSessionId()) return;
-    // Codemode emits a bash event per nested call. Its own output is arbitrary
-    // script data, and the model-facing bash text may omit earlier records.
-    const result: unknown = event.result.structuredContent;
-    const before = run.pending.size;
-    if (result && typeof result === "object" && "output" in result && typeof result.output === "string") {
-      tickets(result.output, run.pending);
-    } else {
-      const content: ToolResultEvent["content"] = event.result.content ?? [];
-      for (const block of content) if (block.type === "text") tickets(block.text, run.pending);
+    for (const [job, id] of backgroundJobs(pi, ctx, event)) {
+      if (!run.pending.has(job)) run.checking = false;
+      run.pending.set(job, id);
     }
-    if (run.pending.size > before) run.checking = false;
   });
 
-  // Bind to the actual trigger, not a quoted event, a timer, or a message
-  // replayed after restart. An unrelated activity doesn't inherit the goal.
-  pi.on("before_agent_start", (event, ctx) => {
-    if (!run?.waiting || event.messageType !== "custom" || event.message.customType !== "pi-wake") return;
-    const receipt = event.message.details as { session?: string; keys?: string[] } | undefined;
-    if (receipt?.session !== ctx.sessionManager.getSessionId() || !Array.isArray(receipt.keys)) return;
+  // Fence replacement even if the trigger is still being prepared. A
+  // follow-up can join this same run without its own before_agent_start.
+  pi.on("before_agent_start", event => {
+    if (run?.waiting && event.messageType === "custom") turn = run.waitForIdle();
+  });
 
-    // Any outstanding job can arrive first. Consume the whole matching
-    // subset once, leaving other jobs available for the next explicit wait.
-    const keys = new Set(receipt.keys);
-    const count = run.pending.size;
-    for (const id of run.pending) if (keys.has("event:" + id + ".json")) run.pending.delete(id);
-    if (run.pending.size === count) return;
-
-    leaveWait(ctx);
+  // Consume results when Pi actually delivers the input, including while
+  // already working on another result or on a user's correction.
+  pi.on("message_start", (event, ctx) => {
+    if (!run?.pending.size || event.message.role !== "custom") return;
+    for (const [job, id] of backgroundJobs(pi, ctx, event)) {
+      if (!run.pending.delete(job)) continue;
+      run.unconfirmed.delete(job);
+      if (run.request === id) run.request = undefined;
+      if (run.waiting) leaveWait(ctx);
+      else run.checking = false;
+    }
   });
 
   function leaveWait(ctx: ExtensionContext) {
@@ -564,22 +628,23 @@ export default function goal(pi: ExtensionAPI) {
   }
 
   pi.on("message_end", ({ message }, ctx) => {
-    if (!run || run.starting) return;
-    if (message.role === "user" || (message.role === "custom" && message.customType === "lark")) {
+    if (!run) return;
+    if (message.role === "user" || (message.role === "custom" && externalRequest(message.details))) {
+      run.corrections++;
+      if (run.starting) return;
       // Re-evaluate the wait under the new instructions. Never infer
       // consent from silence or blindly drop the job on a status question.
       if (run.waiting) leaveWait(ctx);
       else beginStep(run);
-      run.corrections++;
       run.reported = run.request = undefined;
       return;
     }
-    if (run.waiting) return;
+    if (run.starting || run.waiting) return;
     if (message.role === "assistant") {
       const answer = answerText(message.content);
       run.reported = message.stopReason === "stop" ? reportKind(answer) : undefined;
       const id = !run.reported && message.stopReason === "stop" && run.pending.size && waitRequest(answer);
-      run.request = id && run.pending.has(id) ? id : undefined;
+      run.request = id && [...run.pending.values()].includes(id) ? id : undefined;
     }
   });
 
@@ -597,7 +662,11 @@ export default function goal(pi: ExtensionAPI) {
       messages.splice(afterSummary, 0, { role: "user", content: saved.replay, timestamp: 0 });
     }
     const anchor = messages.findLastIndex(m => m.role === "user" || m.role === "custom" || m.role === "compactionSummary");
-    const content = instructions + (run.pending.size ? waitHint : "") + (run.checking ? verify : "");
+    // A script or compaction can hide the launch receipt. Any outstanding
+    // result reopens work, so show one public handle, not the whole backlog.
+    const id = run.pending.values().next().value;
+    const wait = id ? ` Pending dependency: end with Goal waiting: ${id}.` : "";
+    const content = instructions + wait + (run.checking ? verify : "");
     messages.splice(anchor + 1, 0, { role: "user", content, timestamp: Date.now() });
     return { messages };
   });
@@ -619,18 +688,18 @@ export default function goal(pi: ExtensionAPI) {
       if (last?.role !== "toolResult" || last.isError || !last.content.some(b => b.type === "text" && b.text.trim())) return;
       run.blockerClosed = true;
     }
-    // Only a new /goal or explicit resume funds checks. Never infer progress from tool output.
-    if (!run.remaining) {
+    // Only an explicit limit can exhaust a run's automatic checks.
+    if (run.remaining === 0) {
       run.stopStatus = unverified + ": automatic check budget exhausted";
       ctx.ui.notify(run.stopStatus + ". Use /goal resume to continue.", "warning");
       return;
     }
-    run.remaining--;
+    if (run.remaining !== undefined) run.remaining--;
     beginStep(run, true);
-    ctx.ui.setStatus(key, `🎯 Checking · ${run.remaining} left`);
+    ctx.ui.setStatus(key, run.remaining === undefined ? "🎯 Checking" : `🎯 Checking · ${run.remaining} left`);
     return {
       entries: [...event.entries, {
-        type: "custom_message", customType: key + ".checkpoint", content: "Goal checkpoint", display: false,
+        type: "custom_message", customType: key + ".checkpoint", content: "Goal checkpoint", display: false, details: control,
       }],
       continue: true,
     };
@@ -653,13 +722,17 @@ export default function goal(pi: ExtensionAPI) {
   pi.on("agent_settled", ({ aborted }, ctx) => {
     // Pi may dispatch a deferred command before resolving the idle promise.
     turn = undefined;
+    settlements++;
+    const cancelled = aborted && !stopping;
+    stopping = false;
+    if (run?.starting && cancelled) reset(ctx);
     if (!run || run.starting || run.waiting) return;
     keepUpdates(ctx);
     if (!aborted && run.request) {
       run.waiting = run.request;
       run.request = undefined;
       run.unwatch = watchStop(ctx);
-      ctx.ui.setStatus(key, "🎯 Waiting");
+      showWait(ctx, run.unconfirmed.values().next().value);
     } else {
       remember(ctx, aborted ? "Aborted" : run.stopStatus ?? reportStatus(run.reported));
       reset(ctx, "finished");
